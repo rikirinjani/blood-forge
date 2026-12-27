@@ -1,0 +1,2247 @@
+namespace forge
+
+// blood-forge v4 (Blood 0.0.22): generate a reproducible
+// synthetic relational database (MySQL/MariaDB SQL) from a
+// schema file with explicit constraints. No customer data:
+// every value is derived from the schema and the seed.
+//
+//   forge --schema FILE --seed N --out FILE [--force]
+//
+// Exit 0 on success (receipt on stdout), 2 on any refusal or
+// usage error (message on stderr, nothing written, an existing
+// --out untouched). Output is written to an exclusive 0600
+// temp file beside --out and renamed only on full success;
+// an existing --out refuses unless --force, and --force still
+// replaces atomically only on success.
+//
+// Determinism contract: identical seed + identical schema
+// bytes give byte-identical output. Each column draws from
+// its own splitmix64 stream seeded by (seed, table, column),
+// so adding a column does not change other columns' values.
+// Bounded sampling uses rejection (no modulo bias).
+// dist=skew means min of two uniform draws (hot low end).
+// Memory is O(schema + one rendered row + write buffer),
+// independent of row counts; INSERTs are chunked extended
+// inserts (<=500 rows and <=~1MiB per statement, except a
+// single row larger than that on its own).
+//
+// Closed by default: anything outside the documented DSL
+// refuses with a named reason. Composite PK/unique/FK and
+// self-referencing FKs are not supported in v1.
+
+const VERSION: str = "0.4.0"
+const MAX_SCHEMA_BYTES: u64 = 4194304       // 4 MiB
+const MAX_TABLES: u64 = 256
+const MAX_COLS: u64 = 256                   // per table
+const MAX_ROWS_TABLE: u64 = 100000000       // 100M
+const MAX_ROWS_TOTAL: u64 = 200000000       // 200M
+const MAX_PICKS: u64 = 1024                 // pick/enum values per column
+const MAX_VALUE_BYTES: u64 = 16384          // one pick/template value
+const CHUNK_ROWS: u64 = 500
+const CHUNK_BYTES: u64 = 1048576            // ~1 MiB per INSERT
+const WRITE_BUF: u64 = 65536
+
+// type codes
+const T_BIGINT: u64 = 1
+const T_INT: u64 = 2
+const T_VARCHAR: u64 = 3
+const T_TEXT: u64 = 4
+const T_DECIMAL: u64 = 5
+const T_DATE: u64 = 6
+const T_BOOL: u64 = 7
+const T_ENUM: u64 = 8
+
+// generator codes
+const G_NONE: u64 = 0
+const G_SEQ: u64 = 1
+const G_RANGE: u64 = 2
+const G_PICK: u64 = 3
+const G_TEMPLATE: u64 = 4
+const G_FK: u64 = 5
+const G_ENUM: u64 = 6
+
+const DIST_UNIFORM: u64 = 0
+const DIST_SKEW: u64 = 1
+
+// ---------- small helpers ----------
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+
+// Identifiers: [a-z_][a-z0-9_]*, at most 64 bytes (the MySQL
+// identifier limit). Lower-case only, so generated constraint
+// names can never collide by case folding.
+fn ident_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let b0 = s.byte(0)
+    if !is_lower(b0) && b0 != 95 { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 95 { return false }
+    }
+    true
+}
+
+// Unicode code points (varchar(N) counts characters, not
+// bytes). Input is validated UTF-8 before this is used.
+fn codepoints(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+fn find_byte(s: str, want: u8) -> i64 {
+    for i in 0..s.len() {
+        if s.byte(i) == want { return i.to_i64() }
+    }
+    -1
+}
+
+fn find_sub(s: str, sub: str) -> i64 {
+    if sub.len() == 0 || s.len() < sub.len() { return -1 }
+    let last = s.len() - sub.len()
+    for i in 0..last + 1 {
+        let same = true
+        for k in 0..sub.len() {
+            if s.byte(i + k) != sub.byte(k) { same = false; break }
+        }
+        if same { return i.to_i64() }
+    }
+    -1
+}
+
+// Split on one byte, keeping empty fields (so "a||b" yields
+// an empty middle field the caller can refuse).
+fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn digits_of(n: u64) -> u64 {
+    let d: u64 = 1
+    let x = n
+    while x >= 10 { x = x / 10; d += 1 }
+    d
+}
+
+// Strict unsigned decimal: digits only, no sign, no spaces,
+// overflow refuses.
+fn parse_u64_strict(s: str) -> (bool, u64) {
+    if s.len() == 0 || s.len() > 20 { return (false, 0) }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { return (false, 0) }
+        let d = (b - 48).to_u64()
+        if v > (18446744073709551615 - d) / 10 { return (false, 0) }
+        v = v * 10 + d
+    }
+    (true, v)
+}
+
+@overflow(wrap)
+fn bits(x: i64) -> u64 { x.to_u64() }
+
+@overflow(wrap)
+fn unbits(x: u64) -> i64 { x.to_i64() }
+
+@overflow(wrap)
+fn addw(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+fn subw(a: u64, b: u64) -> u64 { a - b }
+
+// Strict signed decimal over the full i64 range.
+fn parse_i64_strict(s: str) -> (bool, i64) {
+    if s.len() == 0 { return (false, 0) }
+    let neg = s.byte(0) == 45
+    let body = if neg { s[1..s.len()].clone() } else { s.clone() }
+    let (ok, mag) = parse_u64_strict(body)
+    if !ok { return (false, 0) }
+    if neg {
+        if mag > 9223372036854775808 { return (false, 0) }
+        if mag == 9223372036854775808 { return (true, unbits(mag)) }
+        return (true, 0 - mag.to_i64())
+    }
+    if mag > 9223372036854775807 { return (false, 0) }
+    (true, mag.to_i64())
+}
+
+fn hex_of(d: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..d.len() {
+        out.push(digits[(d[i] / 16).to_u64()..(d[i] / 16).to_u64() + 1].clone())
+        out.push(digits[(d[i] % 16).to_u64()..(d[i] % 16).to_u64() + 1].clone())
+    }
+    out
+}
+
+fn sha256_hex(data: Vec<u8>) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    hex_of(h.finish())
+}
+
+// ---------- PRNG: splitmix64, one stream per column ----------
+
+@overflow(wrap)
+fn splitmix_mix(x0: u64) -> u64 {
+    let x = x0
+    x = (x ^ (x >> 30)) * 13787848793156543929
+    x = (x ^ (x >> 27)) * 10723151780598845931
+    x ^ (x >> 31)
+}
+
+fn rng_next(mut state: u64) -> u64 {
+    state = addw(state, 11400714819323198485)
+    splitmix_mix(state)
+}
+
+// Uniform in [0, n), n >= 1, by rejection: draws below
+// 2^64 mod n are discarded, so there is no modulo bias.
+// Always consumes at least one draw, including n == 1.
+fn rng_bounded(mut state: u64, n: u64) -> u64 {
+    let t = subw(0, n) % n
+    while true {
+        let x = rng_next(mut state)
+        if x >= t { return x % n }
+    }
+    0
+}
+
+// dist=skew: min of two uniform draws. For a range of size n
+// the value k (0-based from the low end) has probability
+// (2(n-k)-1)/n^2, so the low end is hot: the single lowest
+// value takes ~2/n of rows, about double uniform.
+fn rng_skew(mut state: u64, n: u64) -> u64 {
+    let a = rng_bounded(mut state, n)
+    let b = rng_bounded(mut state, n)
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211
+}
+
+// Stream seed for one column: FNV-1a over the seed as 8
+// little-endian bytes, the table name, one zero byte, and
+// the column name, splitmix-finalised. Keying on names (not
+// positions) is what makes other columns' streams stable
+// when a column is added, removed, or reordered.
+fn stream_seed(seed: u64, table: str, column: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for k in 0..8 {
+        h = fnv_step(h, ((seed >> (k * 8)) % 256).to_u8())
+    }
+    for i in 0..table.len() { h = fnv_step(h, table.byte(i)) }
+    h = fnv_step(h, 0u8)
+    for i in 0..column.len() { h = fnv_step(h, column.byte(i)) }
+    splitmix_mix(h)
+}
+
+// ---------- dates (proleptic Gregorian, days since 1970-01-01) ----------
+
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    if y < 1000 || y > 9999 || m < 1 || m > 12 || d < 1 {
+        return false
+    }
+    let dim: i64 = 31
+    if m == 4 || m == 6 || m == 9 || m == 11 { dim = 30 }
+    if m == 2 { dim = if is_leap(y) { 29 } else { 28 } }
+    d <= dim
+}
+
+// Howard Hinnant's days_from_civil / civil_from_days.
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// Exact YYYY-MM-DD, real calendar date, year 1000..9999
+// (the MySQL DATE range). Returns days since 1970-01-01.
+fn parse_date(s: str) -> (bool, i64) {
+    if s.len() != 10 || s.byte(4) != 45 || s.byte(7) != 45 {
+        return (false, 0)
+    }
+    let (oky, y) = parse_u64_strict(s[0..4].clone())
+    let (okm, m) = parse_u64_strict(s[5..7].clone())
+    let (okd, d) = parse_u64_strict(s[8..10].clone())
+    if !oky || !okm || !okd { return (false, 0) }
+    if !valid_date(y.to_i64(), m.to_i64(), d.to_i64()) {
+        return (false, 0)
+    }
+    (true, days_from_civil(y.to_i64(), m.to_i64(), d.to_i64()))
+}
+
+fn pad2(mut out: std.bytes.Bytes, v: i64) {
+    if v < 10 { out.push_byte(48u8) }
+    out.push_i64(v)
+}
+
+fn format_date_into(mut out: std.bytes.Bytes, days: i64) {
+    let (y, m, d) = civil_from_days(days)
+    out.push_i64(y)
+    out.push_byte(45u8)
+    pad2(mut out, m)
+    out.push_byte(45u8)
+    pad2(mut out, d)
+}
+
+fn format_date(days: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    format_date_into(mut b, days)
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---------- decimals: exact scaled integers, never float ----------
+
+fn pow10(n: u64) -> u64 {
+    let v: u64 = 1
+    for _i in 0..n { v = v * 10 }
+    v
+}
+
+// Parse a decimal literal into a scaled integer at the given
+// scale: optional '-', digits, optional '.' plus 1..scale
+// fraction digits. No '+', no ".5", no "5.", no exponent.
+// Scaled magnitude is capped below 10^18 so it fits i64 with
+// room to spare; decimal(P,S) is therefore capped at P<=18.
+fn parse_decimal_scaled(s: str, scale: u64) -> (bool, i64) {
+    if s.len() == 0 { return (false, 0) }
+    let neg = s.byte(0) == 45
+    let body = if neg { s[1..s.len()].clone() } else { s.clone() }
+    if body.len() == 0 { return (false, 0) }
+    let dot = find_byte(body, 46u8)
+    let int_part = body.clone()
+    let frac_part = ""
+    if dot >= 0 {
+        int_part = body[0..dot.to_u64()].clone()
+        frac_part = body[dot.to_u64() + 1..body.len()].clone()
+        if frac_part.len() == 0 || frac_part.len() > scale {
+            return (false, 0)
+        }
+        if find_byte(frac_part, 46u8) >= 0 { return (false, 0) }
+    }
+    if int_part.len() == 0 || int_part.len() > 18 {
+        return (false, 0)
+    }
+    let (oki, iv) = parse_u64_strict(int_part)
+    if !oki { return (false, 0) }
+    let fv: u64 = 0
+    if frac_part.len() > 0 {
+        let (okf, f) = parse_u64_strict(frac_part.clone())
+        if !okf { return (false, 0) }
+        fv = f * pow10(scale - frac_part.len())
+    }
+    if iv > 1000000000000000000 / pow10(scale) { return (false, 0) }
+    let mag = iv * pow10(scale) + fv
+    if mag >= 1000000000000000000 { return (false, 0) }
+    if neg { return (true, 0 - mag.to_i64()) }
+    (true, mag.to_i64())
+}
+
+fn format_decimal_into(mut out: std.bytes.Bytes, scaled: i64,
+                       scale: u64) {
+    let v = scaled
+    if v < 0 {
+        out.push_byte(45u8)
+        v = 0 - v
+    }
+    let p = pow10(scale)
+    out.push_i64(v / p.to_i64())
+    if scale > 0 {
+        out.push_byte(46u8)
+        let frac = (v % p.to_i64()).to_u64()
+        let fd = digits_of(frac)
+        let want = if frac == 0 { 1 } else { fd }
+        for _i in want..scale { out.push_byte(48u8) }
+        out.push_u64(frac)
+    }
+}
+
+fn format_decimal(scaled: i64, scale: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    format_decimal_into(mut b, scaled, scale)
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---------- SQL string escaping ----------
+
+// Quote a string literal: '' doubling for quotes, \\ for
+// backslash. The output sets a session sql_mode without
+// NO_BACKSLASH_ESCAPES, so \\ is read back as one backslash
+// and '' as one quote on both MySQL and MariaDB. Control
+// bytes cannot occur: the schema parser refuses them.
+fn escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(39u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else if b == 92 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+}
+
+fn escape_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    escape_into(mut b, s)
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---------- schema model ----------
+
+struct Column {
+    name: str,
+    typ: u64,
+    varchar_n: u64,
+    dec_p: u64,
+    dec_s: u64,
+    enum_vals: Vec<str>,
+    pk: bool,
+    unique: bool,
+    nullable: u64,          // percent 0..100
+    gen: u64,
+    seq_start: i64,
+    range_lo: i64,          // scaled for decimal, days for date
+    range_hi: i64,
+    pick_vals: Vec<str>,
+    weights: Vec<u64>,
+    has_weights: bool,
+    weight_total: u64,
+    template: str,
+    fk_table: str,
+    fk_col: str,
+    fk_parent_start: i64,   // resolved in validation
+    fk_parent_rows: u64,    // resolved in validation
+    dist: u64,
+    rng: u64                // stream state during generation
+}
+
+struct Table {
+    name: str,
+    rows: u64,
+    cols: Vec<Column>
+}
+
+struct Schema {
+    db: str,
+    tables: Vec<Table>,
+    err: str
+}
+
+fn new_column(name: str) -> Column {
+    Column {
+        name: name.clone(), typ: 0, varchar_n: 0, dec_p: 0, dec_s: 0,
+        enum_vals: [], pk: false, unique: false, nullable: 0,
+        gen: G_NONE, seq_start: 1, range_lo: 0, range_hi: 0,
+        pick_vals: [], weights: [], has_weights: false,
+        weight_total: 0, template: "", fk_table: "", fk_col: "",
+        fk_parent_start: 0, fk_parent_rows: 0,
+        dist: DIST_UNIFORM, rng: 0
+    }
+}
+
+fn perr(mut sc: Schema, msg: str) -> bool {
+    if sc.err == "" { sc.err = msg.clone() }
+    false
+}
+
+fn type_name(typ: u64) -> str {
+    if typ == T_BIGINT { return "bigint" }
+    if typ == T_INT { return "int" }
+    if typ == T_VARCHAR { return "varchar" }
+    if typ == T_TEXT { return "text" }
+    if typ == T_DECIMAL { return "decimal" }
+    if typ == T_DATE { return "date" }
+    if typ == T_BOOL { return "bool" }
+    if typ == T_ENUM { return "enum" }
+    "?"
+}
+
+// Parse the TYPE token into col. Returns false with sc.err set.
+fn parse_type(mut sc: Schema, mut col: Column, tok: str) -> bool {
+    if tok == "bigint" { col.typ = T_BIGINT; return true }
+    if tok == "int" { col.typ = T_INT; return true }
+    if tok == "text" { col.typ = T_TEXT; return true }
+    if tok == "date" { col.typ = T_DATE; return true }
+    if tok == "bool" { col.typ = T_BOOL; return true }
+    if tok.starts_with("varchar(") && tok.ends_with(")") {
+        let inner = tok[8..tok.len() - 1].clone()
+        let (ok, n) = parse_u64_strict(inner)
+        if !ok || n < 1 || n > 1024 {
+            return perr(mut sc,
+                "error: varchar(N) needs 1<=N<=1024 (closed)")
+        }
+        col.typ = T_VARCHAR
+        col.varchar_n = n
+        return true
+    }
+    if tok.starts_with("decimal(") && tok.ends_with(")") {
+        let inner = tok[8..tok.len() - 1].clone()
+        let parts = split_byte(inner, 44u8)
+        if parts.len() != 2 {
+            return perr(mut sc,
+                "error: decimal(P,S) needs exactly P,S (closed)")
+        }
+        let (okp, p) = parse_u64_strict(parts[0].clone())
+        let (oks, s) = parse_u64_strict(parts[1].clone())
+        if !okp || !oks || p < 1 || p > 18 || s > p {
+            return perr(mut sc,
+                "error: decimal(P,S) needs 1<=P<=18 and 0<=S<=P in v1 (closed)")
+        }
+        col.typ = T_DECIMAL
+        col.dec_p = p
+        col.dec_s = s
+        return true
+    }
+    if tok.starts_with("enum(") && tok.ends_with(")") {
+        let inner = tok[5..tok.len() - 1].clone()
+        let vals = split_byte(inner, 44u8)
+        if vals.len() > MAX_PICKS {
+            return perr(mut sc,
+                "error: enum has more than 1024 values (closed)")
+        }
+        let enum_bytes: u64 = 0
+        for i in 0..vals.len() {
+            let v = vals[i].clone()
+            enum_bytes += v.len()
+            if v.len() == 0 || codepoints(v) > 255 {
+                return perr(mut sc,
+                    "error: enum value empty or over 255 characters (closed)")
+            }
+            for k in 0..v.len() {
+                let b = v.byte(k)
+                if b == 39 || b == 34 || b == 92 || b == 96
+                    || b == 40 || b == 41 {
+                    return perr(mut sc,
+                        "error: enum value contains a quote, backslash, backtick or parenthesis (closed)")
+                }
+            }
+            for j in 0..i {
+                if vals[j] == v {
+                    let msg = "error: duplicate enum value "
+                    msg.push(v)
+                    msg.push(" (closed)")
+                    return perr(mut sc, msg)
+                }
+            }
+            col.enum_vals.push(v)
+        }
+        if enum_bytes > 65535 {
+            return perr(mut sc,
+                "error: enum values total over 65535 bytes (closed)")
+        }
+        col.typ = T_ENUM
+        col.gen = G_ENUM
+        return true
+    }
+    let msg = "error: unknown type "
+    msg.push(tok)
+    msg.push(" (closed)")
+    perr(mut sc, msg)
+}
+
+// Parse one range bound for the column type. Date bounds are
+// YYYY-MM-DD, decimal bounds are decimal literals at the
+// column scale, everything else is a plain integer.
+fn parse_range_bound(mut col: Column, s: str) -> (bool, i64) {
+    if col.typ == T_DATE { return parse_date(s) }
+    if col.typ == T_DECIMAL {
+        return parse_decimal_scaled(s, col.dec_s)
+    }
+    parse_i64_strict(s)
+}
+
+fn range_bound_ok(col: Column, v: i64) -> bool {
+    if col.typ == T_INT {
+        return v >= -2147483648 && v <= 2147483647
+    }
+    if col.typ == T_BOOL { return v == 0 || v == 1 }
+    if col.typ == T_DECIMAL {
+        let lim = pow10(col.dec_p).to_i64()
+        return v > 0 - lim && v < lim
+    }
+    true
+}
+
+// Template placeholders: only {row} (the 1-based row number).
+// Any other brace refuses. Returns (ok, static_codepoints,
+// placeholder_count) for the varchar length check.
+fn template_shape(t: str) -> (bool, u64, u64) {
+    let static_cp: u64 = 0
+    let holes: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 123 {
+            if i + 5 > t.len() || t[i..i + 5].clone() != "{row}" {
+                return (false, 0, 0)
+            }
+            holes += 1
+            i += 5
+        } else if b == 125 {
+            return (false, 0, 0)
+        } else {
+            if b < 128 || b >= 192 { static_cp += 1 }
+            i += 1
+        }
+    }
+    (true, static_cp, holes)
+}
+
+// Parse one `column NAME TYPE [attrs]` line and append it to
+// the current (last) table. All cross-checks that need only
+// this column and its table's row count happen here; FK
+// resolution happens in validate_schema.
+fn parse_column(mut sc: Schema, toks: Vec<str>) -> bool {
+    let ti = sc.tables.len() - 1
+    let rows = sc.tables[ti].rows
+    if toks.len() < 3 {
+        return perr(mut sc,
+            "error: column line needs NAME TYPE [attrs] (closed)")
+    }
+    let name = toks[1].clone()
+    if !ident_ok(name) {
+        let msg = "error: bad column name "
+        msg.push(name)
+        msg.push(" (want [a-z_][a-z0-9_]*, <=64) (closed)")
+        return perr(mut sc, msg)
+    }
+    if sc.tables[ti].cols.len() >= MAX_COLS {
+        return perr(mut sc,
+            "error: more than 256 columns in one table (closed)")
+    }
+    for i in 0..sc.tables[ti].cols.len() {
+        if sc.tables[ti].cols[i].name == name {
+            let msg = "error: duplicate column "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(".")
+            msg.push(name)
+            msg.push(" (closed)")
+            return perr(mut sc, msg)
+        }
+    }
+    let col = new_column(name.clone())
+    if !parse_type(mut sc, mut col, toks[2].clone()) {
+        return false
+    }
+    let gen_tok = if col.gen == G_ENUM { "enum" } else { "" }
+    let seen_pk = false
+    let seen_unique = false
+    let seen_nullable = false
+    let seen_weights = false
+    let seen_dist = false
+    for ai in 3..toks.len() {
+        let tok = toks[ai].clone()
+        let eq = find_byte(tok, 61u8)
+        let key = tok.clone()
+        let val = ""
+        let has_val = false
+        if eq >= 0 {
+            key = tok[0..eq.to_u64()].clone()
+            val = tok[eq.to_u64() + 1..tok.len()].clone()
+            has_val = true
+        }
+        if key == "pk" || key == "unique" {
+            if has_val {
+                let msg = "error: attribute "
+                msg.push(key)
+                msg.push(" takes no value (closed)")
+                return perr(mut sc, msg)
+            }
+            if key == "pk" {
+                if seen_pk {
+                    return perr(mut sc,
+                        "error: duplicate attribute pk (closed)")
+                }
+                seen_pk = true
+                col.pk = true
+            } else {
+                if seen_unique {
+                    return perr(mut sc,
+                        "error: duplicate attribute unique (closed)")
+                }
+                seen_unique = true
+                col.unique = true
+            }
+        } else if key == "seq" || key == "range" || key == "pick"
+            || key == "template" || key == "fk" {
+            if col.gen != G_NONE {
+                let msg = "error: column "
+                msg.push(name.clone())
+                msg.push(" has more than one generator (")
+                msg.push(gen_tok.clone())
+                msg.push(" and ")
+                msg.push(key.clone())
+                msg.push(") (closed)")
+                return perr(mut sc, msg)
+            }
+            gen_tok = key.clone()
+            if key == "seq" {
+                col.gen = G_SEQ
+                col.seq_start = 1
+                if has_val {
+                    let (ok, v) = parse_i64_strict(val)
+                    if !ok {
+                        return perr(mut sc,
+                            "error: seq=START needs an integer start (closed)")
+                    }
+                    col.seq_start = v
+                }
+            } else if key == "range" {
+                if !has_val {
+                    return perr(mut sc,
+                        "error: range needs range=LO..HI (closed)")
+                }
+                col.gen = G_RANGE
+                let dd = find_sub(val, "..")
+                if dd < 0 {
+                    return perr(mut sc,
+                        "error: range needs range=LO..HI (closed)")
+                }
+                let lo_s = val[0..dd.to_u64()].clone()
+                let hi_s = val[dd.to_u64() + 2..val.len()].clone()
+                let (oklo, lo) = parse_range_bound(mut col, lo_s)
+                let (okhi, hi) = parse_range_bound(mut col, hi_s)
+                if !oklo || !okhi {
+                    let msg = "error: bad range bound for column "
+                    msg.push(name.clone())
+                    msg.push(" of type ")
+                    msg.push(type_name(col.typ))
+                    msg.push(" (closed)")
+                    return perr(mut sc, msg)
+                }
+                col.range_lo = lo
+                col.range_hi = hi
+            } else if key == "pick" {
+                if !has_val || val.len() == 0 {
+                    return perr(mut sc,
+                        "error: pick needs pick=a|b|c (closed)")
+                }
+                col.gen = G_PICK
+                let vals = split_byte(val, 124u8)
+                if vals.len() > MAX_PICKS {
+                    return perr(mut sc,
+                        "error: pick has more than 1024 values (closed)")
+                }
+                for i in 0..vals.len() {
+                    let v = vals[i].clone()
+                    if v.len() == 0 {
+                        return perr(mut sc,
+                            "error: pick value is empty (closed)")
+                    }
+                    if v.len() > MAX_VALUE_BYTES {
+                        return perr(mut sc,
+                            "error: pick value over 16384 bytes (closed)")
+                    }
+                    for j in 0..i {
+                        if vals[j] == v {
+                            let msg = "error: duplicate pick value "
+                            msg.push(v.clone())
+                            msg.push(" (closed; use weights= instead)")
+                            return perr(mut sc, msg)
+                        }
+                    }
+                    col.pick_vals.push(v)
+                }
+            } else if key == "template" {
+                if !has_val || val.len() == 0 {
+                    return perr(mut sc,
+                        "error: template needs template=...{row}... (closed)")
+                }
+                if val.len() > MAX_VALUE_BYTES {
+                    return perr(mut sc,
+                        "error: template over 16384 bytes (closed)")
+                }
+                col.gen = G_TEMPLATE
+                col.template = val
+            } else {
+                if !has_val {
+                    return perr(mut sc,
+                        "error: fk needs fk=table.column (closed)")
+                }
+                col.gen = G_FK
+                let parts = split_byte(val, 46u8)
+                if parts.len() != 2 || !ident_ok(parts[0].clone())
+                    || !ident_ok(parts[1].clone()) {
+                    return perr(mut sc,
+                        "error: fk needs fk=table.column with plain identifiers; composite FKs are not supported in v1 (closed)")
+                }
+                col.fk_table = parts[0].clone()
+                col.fk_col = parts[1].clone()
+            }
+        } else if key == "nullable" {
+            if seen_nullable {
+                return perr(mut sc,
+                    "error: duplicate attribute nullable (closed)")
+            }
+            seen_nullable = true
+            if !has_val {
+                return perr(mut sc,
+                    "error: nullable needs nullable=PCT (closed)")
+            }
+            let (ok, v) = parse_u64_strict(val)
+            if !ok || v > 100 {
+                return perr(mut sc,
+                    "error: nullable=PCT needs 0<=PCT<=100 (closed)")
+            }
+            col.nullable = v
+        } else if key == "weights" {
+            if seen_weights {
+                return perr(mut sc,
+                    "error: duplicate attribute weights (closed)")
+            }
+            seen_weights = true
+            if !has_val || val.len() == 0 {
+                return perr(mut sc,
+                    "error: weights needs weights=w1,w2,... (closed)")
+            }
+            col.has_weights = true
+            let parts = split_byte(val, 44u8)
+            if parts.len() > MAX_PICKS {
+                return perr(mut sc,
+                    "error: weights has more than 1024 entries (closed)")
+            }
+            for i in 0..parts.len() {
+                let (ok, w) = parse_u64_strict(parts[i].clone())
+                if !ok || w > 1000000000 {
+                    return perr(mut sc,
+                        "error: each weight must be an integer 0..1000000000 (closed)")
+                }
+                col.weights.push(w)
+                col.weight_total += w
+            }
+        } else if key == "dist" {
+            if seen_dist {
+                return perr(mut sc,
+                    "error: duplicate attribute dist (closed)")
+            }
+            seen_dist = true
+            if !has_val || (val != "uniform" && val != "skew") {
+                return perr(mut sc,
+                    "error: dist must be dist=uniform or dist=skew (closed)")
+            }
+            col.dist = if val == "skew" { DIST_SKEW } else { DIST_UNIFORM }
+        } else {
+            let msg = "error: unknown attribute "
+            msg.push(key)
+            msg.push(" on column ")
+            msg.push(name.clone())
+            msg.push(" (closed)")
+            return perr(mut sc, msg)
+        }
+    }
+    // pk implies seq starting at 1 when no generator is given.
+    if col.pk && col.gen == G_NONE {
+        col.gen = G_SEQ
+        col.seq_start = 1
+    }
+    if col.gen == G_NONE {
+        let msg = "error: column "
+        msg.push(name.clone())
+        msg.push(" has no generator (want seq, range=, pick=, template=, fk=, or an enum type) (closed)")
+        return perr(mut sc, msg)
+    }
+    if col.pk {
+        if col.typ != T_BIGINT && col.typ != T_INT {
+            return perr(mut sc,
+                "error: pk column must be bigint or int in v1 (closed)")
+        }
+        if col.gen != G_SEQ {
+            return perr(mut sc,
+                "error: pk column must use seq (explicit or implied) in v1 (closed)")
+        }
+        if col.nullable > 0 {
+            return perr(mut sc,
+                "error: pk column cannot be nullable (closed)")
+        }
+        if col.unique {
+            return perr(mut sc,
+                "error: pk column cannot also be unique; the primary key is already unique (closed)")
+        }
+        for i in 0..sc.tables[ti].cols.len() {
+            if sc.tables[ti].cols[i].pk {
+                return perr(mut sc,
+                    "error: more than one pk column in one table; composite primary keys are not supported in v1 (closed)")
+            }
+        }
+    }
+    // generator/type matrix
+    let gen_ok = false
+    if col.gen == G_SEQ {
+        gen_ok = col.typ == T_BIGINT || col.typ == T_INT
+    } else if col.gen == G_RANGE {
+        gen_ok = col.typ == T_BIGINT || col.typ == T_INT
+            || col.typ == T_DECIMAL || col.typ == T_DATE
+            || col.typ == T_BOOL
+    } else if col.gen == G_PICK || col.gen == G_TEMPLATE {
+        gen_ok = col.typ == T_VARCHAR || col.typ == T_TEXT
+    } else if col.gen == G_FK {
+        gen_ok = col.typ == T_BIGINT || col.typ == T_INT
+    } else if col.gen == G_ENUM {
+        gen_ok = col.typ == T_ENUM
+    }
+    if !gen_ok {
+        let msg = "error: generator does not fit type "
+        msg.push(type_name(col.typ))
+        msg.push(" on column ")
+        msg.push(name.clone())
+        msg.push(" (closed)")
+        return perr(mut sc, msg)
+    }
+    if col.has_weights && col.gen != G_PICK && col.gen != G_ENUM {
+        return perr(mut sc,
+            "error: weights= only fits pick= and enum columns (closed)")
+    }
+    if seen_dist && col.gen != G_RANGE && col.gen != G_FK {
+        return perr(mut sc,
+            "error: dist= only fits range= and fk= columns (closed)")
+    }
+    if col.has_weights {
+        let want = if col.gen == G_PICK { col.pick_vals.len() }
+                   else { col.enum_vals.len() }
+        if col.weights.len() != want {
+            let msg = "error: weights count "
+            std.text.push_u64(mut msg, col.weights.len())
+            msg.push(" does not match value count ")
+            std.text.push_u64(mut msg, want)
+            msg.push(" on column ")
+            msg.push(name.clone())
+            msg.push(" (closed)")
+            return perr(mut sc, msg)
+        }
+        if col.weight_total == 0 {
+            return perr(mut sc,
+                "error: weights sum to zero (closed)")
+        }
+    }
+    // unique only where distinctness holds by construction
+    if col.unique {
+        let guaranteed = col.gen == G_SEQ
+            || (col.gen == G_TEMPLATE
+                && find_sub(col.template, "{row}") >= 0)
+        if !guaranteed {
+            let msg = "error: unique on column "
+            msg.push(name.clone())
+            msg.push(" is not guaranteed by construction; unique fits seq and template containing {row} only in v1 (closed)")
+            return perr(mut sc, msg)
+        }
+    }
+    if col.unique && col.typ == T_VARCHAR
+        && col.varchar_n * 4 > 3072 {
+        return perr(mut sc,
+            "error: unique varchar over 768 characters exceeds the InnoDB index key limit at utf8mb4 (closed)")
+    }
+    if col.unique && col.typ == T_TEXT {
+        return perr(mut sc,
+            "error: unique text is refused by MySQL (error 1170); use unique varchar(768) or narrower (closed)")
+    }
+    // per-generator value checks
+    if col.gen == G_SEQ {
+        let lo: i64 = if col.typ == T_INT { -2147483648 }
+                      else { unbits(9223372036854775808) }
+        let hi: i64 = if col.typ == T_INT { 2147483647 }
+                      else { 9223372036854775807 }
+        if col.typ == T_BIGINT
+            && col.seq_start == unbits(9223372036854775808) {
+            return perr(mut sc,
+                "error: bigint minimum seq start is not supported in v1 (SQL literal edge) (closed)")
+        }
+        if col.seq_start < lo || col.seq_start > hi {
+            return perr(mut sc,
+                "error: seq start out of type bounds (closed)")
+        }
+        if rows > 0 && rows - 1 > subw(bits(hi), bits(col.seq_start)) {
+            return perr(mut sc,
+                "error: seq values would overflow the column type (closed)")
+        }
+    }
+    if col.gen == G_RANGE {
+        if col.typ == T_BIGINT
+            && col.range_lo == unbits(9223372036854775808) {
+            return perr(mut sc,
+                "error: bigint minimum range bound is not supported in v1 (SQL literal edge) (closed)")
+        }
+        if col.range_lo > col.range_hi {
+            return perr(mut sc,
+                "error: range LO is greater than HI (closed)")
+        }
+        if !range_bound_ok(col, col.range_lo)
+            || !range_bound_ok(col, col.range_hi) {
+            let msg = "error: range bound out of bounds for type "
+            msg.push(type_name(col.typ))
+            msg.push(" on column ")
+            msg.push(name.clone())
+            msg.push(" (closed)")
+            return perr(mut sc, msg)
+        }
+    }
+    if col.gen == G_PICK && col.typ == T_VARCHAR {
+        for i in 0..col.pick_vals.len() {
+            if codepoints(col.pick_vals[i].clone()) > col.varchar_n {
+                return perr(mut sc,
+                    "error: pick value longer than varchar(N) (closed)")
+            }
+        }
+    }
+    if col.gen == G_PICK && col.typ == T_TEXT {
+        for i in 0..col.pick_vals.len() {
+            if col.pick_vals[i].len() > 65535 {
+                return perr(mut sc,
+                    "error: text pick value over 65535 bytes (TEXT per-value limit) (closed)")
+            }
+        }
+    }
+    if col.gen == G_TEMPLATE {
+        let (ok, static_cp, holes) = template_shape(col.template)
+        if !ok {
+            return perr(mut sc,
+                "error: template placeholder must be exactly {row} (closed)")
+        }
+        if col.typ == T_VARCHAR {
+            let row_digits = digits_of(if rows > 0 { rows } else { 1 })
+            if static_cp + holes * row_digits > col.varchar_n {
+                return perr(mut sc,
+                    "error: template rendered length can exceed varchar(N) (closed)")
+            }
+        }
+        if col.typ == T_TEXT {
+            // Worst rendered size in bytes (not codepoints, not
+            // SQL-escaped): static bytes plus the widest {row}
+            // rendering, reached on the final row. The 16384
+            // raw cap already bounds this far under 65535
+            // (all-{row} template: 3276 holes x 9 digits at
+            // 100M rows); checked explicitly so the TEXT
+            // per-value limit is a named preflight refusal
+            // if the caps ever move.
+            let row_digits = digits_of(if rows > 0 { rows } else { 1 })
+            let rendered = col.template.len() - holes * 5
+                + holes * row_digits
+            if rendered > 65535 {
+                return perr(mut sc,
+                    "error: text template rendered value can exceed 65535 bytes (TEXT per-value limit) (closed)")
+            }
+        }
+    }
+    sc.tables[ti].cols.push(col)
+    true
+}
+
+// Tokenise one schema line. A '#' at the start of the line or
+// preceded by whitespace starts a comment; a '#' inside a
+// value (template=a#b) is part of the value. Values never
+// contain spaces: tokens split on spaces and tabs.
+fn line_tokens(line: str) -> Vec<str> {
+    let cut = line.len()
+    for i in 0..line.len() {
+        if line.byte(i) == 35
+            && (i == 0 || line.byte(i - 1) == 32
+                || line.byte(i - 1) == 9) {
+            cut = i
+            break
+        }
+    }
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < cut {
+        while i < cut && (line.byte(i) == 32 || line.byte(i) == 9) {
+            i += 1
+        }
+        if i >= cut { break }
+        let start = i
+        while i < cut && line.byte(i) != 32 && line.byte(i) != 9 {
+            i += 1
+        }
+        toks.push(line[start..i].clone())
+    }
+    toks
+}
+
+fn parse_schema(data: Vec<u8>) -> Schema {
+    let sc = Schema { db: "", tables: [], err: "" }
+    if data.len() > MAX_SCHEMA_BYTES {
+        sc.err = "error: schema file over 4MiB (closed)"
+        return sc
+    }
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187
+        && data[2] == 191 {
+        sc.err = "error: schema starts with a UTF-8 BOM (closed)"
+        return sc
+    }
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 32 && b != 9 && b != 10 && b != 13 {
+            sc.err = "error: schema contains a control byte (closed)"
+            return sc
+        }
+        if b == 127 {
+            sc.err = "error: schema contains a control byte (closed)"
+            return sc
+        }
+    }
+    let text = (try std.text.from_utf8_slice(data)).ok() ?? ""
+    if text.len() == 0 && data.len() > 0 {
+        sc.err = "error: schema is not valid UTF-8 (closed)"
+        return sc
+    }
+    let seen_db = false
+    let in_table = false
+    let total_rows: u64 = 0
+    let pos: u64 = 0
+    while pos <= text.len() {
+        let nl = pos
+        while nl < text.len() && text.byte(nl) != 10 { nl += 1 }
+        let line = text[pos..nl].clone()
+        if line.len() > 0 && line.byte(line.len() - 1) == 13 {
+            line = line[0..line.len() - 1].clone()
+        }
+        pos = nl + 1
+        let toks = line_tokens(line)
+        if toks.len() == 0 {
+            if nl >= text.len() { break }
+            continue
+        }
+        let dir = toks[0].clone()
+        if !in_table && dir == "database" {
+            if seen_db {
+                perr(mut sc,
+                    "error: more than one database line (closed)")
+                return sc
+            }
+            if sc.tables.len() > 0 {
+                perr(mut sc,
+                    "error: database line must come before any table (closed)")
+                return sc
+            }
+            if toks.len() != 2 || !ident_ok(toks[1].clone()) {
+                perr(mut sc,
+                    "error: database needs one name [a-z_][a-z0-9_]*, <=64 (closed)")
+                return sc
+            }
+            seen_db = true
+            sc.db = toks[1].clone()
+        } else if !in_table && dir == "table" {
+            if !seen_db {
+                perr(mut sc,
+                    "error: table before any database line (closed)")
+                return sc
+            }
+            if toks.len() != 3 || !ident_ok(toks[1].clone())
+                || !toks[2].starts_with("rows=") {
+                perr(mut sc,
+                    "error: table line is: table NAME rows=N (closed)")
+                return sc
+            }
+            if sc.tables.len() >= MAX_TABLES {
+                perr(mut sc,
+                    "error: more than 256 tables (closed)")
+                return sc
+            }
+            for i in 0..sc.tables.len() {
+                if sc.tables[i].name == toks[1] {
+                    let msg = "error: duplicate table "
+                    msg.push(toks[1].clone())
+                    msg.push(" (closed)")
+                    perr(mut sc, msg)
+                    return sc
+                }
+            }
+            let (ok, rows) = parse_u64_strict(
+                toks[2][5..toks[2].len()].clone())
+            if !ok || rows > MAX_ROWS_TABLE {
+                perr(mut sc,
+                    "error: rows=N needs 0<=N<=100000000 (closed)")
+                return sc
+            }
+            total_rows += rows
+            if total_rows > MAX_ROWS_TOTAL {
+                perr(mut sc,
+                    "error: total rows over 200000000 (closed)")
+                return sc
+            }
+            sc.tables.push(Table {
+                name: toks[1].clone(), rows: rows, cols: [] })
+            in_table = true
+        } else if in_table && dir == "column" {
+            if !parse_column(mut sc, toks) { return sc }
+        } else if in_table && dir == "end" {
+            if toks.len() != 1 {
+                perr(mut sc,
+                    "error: end takes no arguments (closed)")
+                return sc
+            }
+            if sc.tables[sc.tables.len() - 1].cols.len() == 0 {
+                perr(mut sc,
+                    "error: table with no columns (closed)")
+                return sc
+            }
+            in_table = false
+        } else {
+            let msg = "error: unknown or misplaced directive "
+            msg.push(dir)
+            msg.push(" (want database, table, column, end) (closed)")
+            perr(mut sc, msg)
+            return sc
+        }
+        if nl >= text.len() { break }
+    }
+    if in_table {
+        perr(mut sc, "error: table without end (closed)")
+        return sc
+    }
+    if !seen_db {
+        perr(mut sc, "error: schema has no database line (closed)")
+        return sc
+    }
+    if sc.tables.len() == 0 {
+        perr(mut sc, "error: schema has no tables (closed)")
+        return sc
+    }
+    sc
+}
+
+// Packed DECIMAL storage (MySQL/MariaDB binary format): nine
+// digits per 4 bytes, integer and fractional parts separately,
+// leftover 1-2 digits 1 byte, 3-4 -> 2, 5-6 -> 3, 7-9 -> 4.
+// decimal(18,2) is therefore 9 bytes, not 8.
+fn decimal_digit_bytes(digits: u64) -> u64 {
+    let bytes = (digits / 9) * 4
+    let left = digits % 9
+    if left == 0 { return bytes }
+    if left <= 2 { return bytes + 1 }
+    if left <= 4 { return bytes + 2 }
+    if left <= 6 { return bytes + 3 }
+    bytes + 4
+}
+
+fn decimal_bytes(p: u64, s: u64) -> u64 {
+    decimal_digit_bytes(p - s) + decimal_digit_bytes(s)
+}
+
+// Cross-table validation: FK targets and generated constraint
+// name lengths. An FK parent must be an earlier table (so
+// CREATE/INSERT order satisfies the constraint with checks
+// on), its pk column, seq-generated, same integer type.
+fn validate_schema(mut sc: Schema) -> bool {
+    for ti in 0..sc.tables.len() {
+        // Server row-size rules, measured by reviewers on
+        // MySQL 8.0.46 and MariaDB 10.11.14 (utf8mb4_bin,
+        // 16K pages). Two separate sums, refuse if either
+        // server would:
+        //
+        // Inline (CREATE/INSERT, limit 8125): one combined
+        // sum, not independent caps -- mixed rows are the
+        // failure mode (190 text columns at 40-byte values
+        // plus 65 bigint columns passes two independent caps
+        // and dies at INSERT on both servers). Base 26 is the
+        // measured row header plus a bigint primary key, so
+        // the pk column itself is not counted again; the same
+        // base is kept for an int or absent pk (slight
+        // over-refusal there). Plus ceil(nullable columns/8),
+        // bigint 8, int 4, decimal at packed size, date 3,
+        // bool 1, enum 1 (2 above 255 labels), varchar up to
+        // 63 chars in full at utf8mb4 (4n+2), wider varchar
+        // and text 41. Gate edges: bigint pk + 190 text + 38
+        // bigint = 8120 accepts, +39 = 8128 refuses; the
+        // 8126 sum itself also fails on both servers
+        // (190 text + 62 decimal(10,0)), so refuse over 8125.
+        //
+        // Declared (limit 65535): 4n+2 for every varchar plus
+        // the fixed columns (text counted at the same 41 as
+        // inline, enum 1/2, nullable bitmap included), so
+        // 16x varchar(1024) and 190x varchar(255) refuse
+        // while 15x varchar(1024) and 64x varchar(255) accept.
+        //
+        // Keys: both servers allow 64 indexes per table, the
+        // primary key included, and every unique and foreign
+        // key column makes its own index.
+        //
+        // Table definition (MariaDB, limit 65245): column
+        // names, enum labels and CHECK texts share one
+        // ~64KiB definition; MySQL accepted every measured
+        // case, MariaDB refuses at CREATE (1117). Measured
+        // to the byte: 17 per column (pk included) plus
+        // name length + 1 per column, plus per enum column
+        // label bytes + label count + 2, plus if any CHECK
+        // 16 + per check (constraint name length +
+        // expression length + 6). Our CHECK is written
+        // BETWEEN; its stored form is unmeasured, so the
+        // expression is counted in the longer normalised
+        // two-sided form (`c` >= lo and `c` <= hi), a
+        // conservative over-refusal. Identical enum label
+        // lists in two columns are counted twice (MariaDB
+        // may store them once; over-refusal is safe).
+        // Separately, over 255 enum columns refuses (256
+        // enum columns with different lists fail on
+        // MariaDB, 255 load).
+        let declared: u64 = 0
+        let inline: u64 = 26
+        let nullable_cols: u64 = 0
+        let keys: u64 = 0
+        let defn: u64 = 17 * sc.tables[ti].cols.len()
+        let defn_checks: u64 = 0
+        let enum_cols: u64 = 0
+        // CHECK constraint names are numbered globally in
+        // declaration order (see write_ddl), so this table's
+        // first ck number follows earlier tables' checks.
+        let ck_n: u64 = 0
+        for pj in 0..ti {
+            for pk2 in 0..sc.tables[pj].cols.len() {
+                if sc.tables[pj].cols[pk2].gen == G_RANGE {
+                    ck_n += 1
+                }
+            }
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            let col = sc.tables[ti].cols[ci]
+            defn += col.name.len() + 1
+            if col.typ == T_ENUM {
+                enum_cols += 1
+                defn += col.enum_vals.len() + 2
+                for ei in 0..col.enum_vals.len() {
+                    defn += col.enum_vals[ei].len()
+                }
+            }
+            if col.gen == G_RANGE {
+                ck_n += 1
+                let ck_name = constraint_name("ck_", ck_n)
+                let expr_len = 2 * col.name.len()
+                    + bound_literal(col, col.range_lo).len()
+                    + bound_literal(col, col.range_hi).len() + 17
+                defn_checks += ck_name.len() + expr_len + 6
+            }
+            if col.nullable > 0 { nullable_cols += 1 }
+            // A column both unique and fk counts twice: each
+            // may make its own index, so refuse conservatively.
+            if col.pk { keys += 1 }
+            if col.unique { keys += 1 }
+            if col.gen == G_FK { keys += 1 }
+            let fixed: u64 = 0
+            if col.typ == T_BIGINT { fixed = 8 }
+            else if col.typ == T_INT { fixed = 4 }
+            else if col.typ == T_BOOL { fixed = 1 }
+            else if col.typ == T_DATE { fixed = 3 }
+            else if col.typ == T_DECIMAL {
+                fixed = decimal_bytes(col.dec_p, col.dec_s)
+            } else if col.typ == T_ENUM {
+                fixed = if col.enum_vals.len() > 255 { 2 }
+                        else { 1 }
+            }
+            if col.typ == T_VARCHAR {
+                declared += col.varchar_n * 4 + 2
+                inline += if col.varchar_n <= 63 {
+                    col.varchar_n * 4 + 2
+                } else { 41 }
+            } else if col.typ == T_TEXT {
+                declared += 41
+                inline += 41
+            } else {
+                declared += fixed
+                if !col.pk { inline += fixed }
+            }
+        }
+        let bitmap = (nullable_cols + 7) / 8
+        declared += bitmap
+        inline += bitmap
+        if defn_checks > 0 { defn += 16 + defn_checks }
+        if declared > 65535 {
+            let msg = "error: table "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(" declared row width over 65535 bytes at utf8mb4 (closed)")
+            return perr(mut sc, msg)
+        }
+        if inline > 8125 {
+            let msg = "error: table "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(" estimated inline row width over 8125 bytes (combined InnoDB row-size sum; narrow or drop columns) (closed)")
+            return perr(mut sc, msg)
+        }
+        if defn > 65245 {
+            let msg = "error: table "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(" table definition over 65245 bytes (column names plus enum labels plus CHECK texts share one MariaDB definition; shorten labels or names) (closed)")
+            return perr(mut sc, msg)
+        }
+        if enum_cols > 255 {
+            let msg = "error: table "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(" has over 255 enum columns (MariaDB table definition limit) (closed)")
+            return perr(mut sc, msg)
+        }
+        if keys > 64 {
+            let msg = "error: table "
+            msg.push(sc.tables[ti].name.clone())
+            msg.push(" has over 64 keys (primary key plus unique and foreign key columns; server limit is 64 indexes per table) (closed)")
+            return perr(mut sc, msg)
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            let tname = sc.tables[ti].name.clone()
+            let cname = sc.tables[ti].cols[ci].name.clone()
+            if sc.tables[ti].cols[ci].gen != G_FK { continue }
+            let pt_name = sc.tables[ti].cols[ci].fk_table.clone()
+            let pc_name = sc.tables[ti].cols[ci].fk_col.clone()
+            let parent: i64 = -1
+            let parent_anywhere = false
+            for pi in 0..sc.tables.len() {
+                if sc.tables[pi].name == pt_name {
+                    parent_anywhere = true
+                    if pi < ti { parent = pi.to_i64() }
+                }
+            }
+            if !parent_anywhere {
+                let msg = "error: fk parent table "
+                msg.push(pt_name)
+                msg.push(" does not exist (closed)")
+                return perr(mut sc, msg)
+            }
+            if parent < 0 {
+                let msg = "error: fk parent table "
+                msg.push(pt_name)
+                msg.push(" must be declared before ")
+                msg.push(tname.clone())
+                msg.push("; forward and self references are not supported in v1 (closed)")
+                return perr(mut sc, msg)
+            }
+            let pi = parent.to_u64()
+            let pcol: i64 = -1
+            for pj in 0..sc.tables[pi].cols.len() {
+                if sc.tables[pi].cols[pj].name == pc_name {
+                    pcol = pj.to_i64()
+                }
+            }
+            if pcol < 0 {
+                let msg = "error: fk parent column "
+                msg.push(pt_name.clone())
+                msg.push(".")
+                msg.push(pc_name)
+                msg.push(" does not exist (closed)")
+                return perr(mut sc, msg)
+            }
+            let pj = pcol.to_u64()
+            if !sc.tables[pi].cols[pj].pk
+                || sc.tables[pi].cols[pj].gen != G_SEQ {
+                return perr(mut sc,
+                    "error: fk parent column must be the parent table's pk seq column in v1 (closed)")
+            }
+            if sc.tables[pi].cols[pj].typ
+                != sc.tables[ti].cols[ci].typ {
+                return perr(mut sc,
+                    "error: fk column type must match the parent pk type exactly (closed)")
+            }
+            if sc.tables[ti].rows > 0
+                && sc.tables[ti].cols[ci].nullable < 100
+                && sc.tables[pi].rows == 0 {
+                return perr(mut sc,
+                    "error: fk parent table has 0 rows but the child needs values (closed)")
+            }
+            sc.tables[ti].cols[ci].fk_parent_start =
+                sc.tables[pi].cols[pj].seq_start
+            sc.tables[ti].cols[ci].fk_parent_rows =
+                sc.tables[pi].rows
+        }
+    }
+    true
+}
+
+// ---------- streaming writer over the temp file ----------
+
+struct Writer {
+    fd: std.os.Fd,
+    buf: std.bytes.Bytes,
+    failed: bool,
+    total: u64
+}
+
+fn wflush(mut w: Writer) needs { std.sys.Fs } {
+    if w.failed || w.buf.len() == 0 {
+        w.buf.clear()
+        return
+    }
+    let ok = try { std.sys.Fs.write_all(w.fd, w.buf.view_of())?; true }
+             catch { std.sys.IoError { .. } => false }
+    if !ok { w.failed = true }
+    w.buf.clear()
+}
+
+fn wput(mut w: Writer, bytes: [u8]) needs { std.sys.Fs } {
+    if w.failed { return }
+    w.total += bytes.len()
+    if w.buf.len() + bytes.len() > WRITE_BUF {
+        wflush(mut w)
+        if w.failed { return }
+        if bytes.len() >= WRITE_BUF {
+            let ok = try {
+                std.sys.Fs.write_all(w.fd, bytes)?; true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok { w.failed = true }
+            return
+        }
+    }
+    w.buf.push_bytes(bytes)
+}
+
+fn wput_str(mut w: Writer, s: str) needs { std.sys.Fs } {
+    wput(mut w, std.bytes.of_str(s))
+}
+
+// ---------- DDL ----------
+
+fn sql_type(col: Column) -> str {
+    if col.typ == T_BIGINT { return "BIGINT" }
+    if col.typ == T_INT { return "INT" }
+    if col.typ == T_TEXT { return "TEXT" }
+    if col.typ == T_DATE { return "DATE" }
+    if col.typ == T_BOOL { return "BOOLEAN" }
+    if col.typ == T_VARCHAR {
+        let s = "VARCHAR("
+        std.text.push_u64(mut s, col.varchar_n)
+        s.push(")")
+        return s
+    }
+    if col.typ == T_DECIMAL {
+        let s = "DECIMAL("
+        std.text.push_u64(mut s, col.dec_p)
+        s.push(",")
+        std.text.push_u64(mut s, col.dec_s)
+        s.push(")")
+        return s
+    }
+    let s = "ENUM("
+    for i in 0..col.enum_vals.len() {
+        if i > 0 { s.push(",") }
+        s.push(escape_str(col.enum_vals[i].clone()))
+    }
+    s.push(")")
+    s
+}
+
+// A range bound as a SQL literal, for CHECK constraints.
+fn bound_literal(col: Column, v: i64) -> str {
+    if col.typ == T_DATE {
+        let s = "'"
+        s.push(format_date(v))
+        s.push("'")
+        return s
+    }
+    if col.typ == T_DECIMAL {
+        return format_decimal(v, col.dec_s)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_i64(v)
+    (try b.to_str()).ok() ?? "0"
+}
+
+// Constraint names are numbered globally (fk_1, ck_1, uq_1,
+// in declaration order), never built from table/column names:
+// fk_<table>_<column> collides (a_b.c vs a.b_c) and can pass
+// the 64-character identifier limit with two legal names.
+fn constraint_name(prefix: str, n: u64) -> str {
+    let s = prefix.clone()
+    std.text.push_u64(mut s, n)
+    s
+}
+
+fn write_ddl(mut w: Writer, sc: Schema, seed: u64,
+             schema_sha: str) needs { std.sys.Fs } {
+    let head = "-- generated by blood-forge "
+    head.push(VERSION)
+    head.push(" seed=")
+    std.text.push_u64(mut head, seed)
+    head.push(" schema_sha256=")
+    head.push(schema_sha)
+    head.push("\n")
+    head.push("-- synthetic data only: every value derives from the schema and seed above.\n")
+    head.push("SET NAMES utf8mb4;\n")
+    // Measured zero-warning strict set on MySQL 8.0;
+    // STRICT_ALL_TABLES alone warns (3135).
+    head.push("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO';\n")
+    head.push("CREATE DATABASE IF NOT EXISTS `")
+    head.push(sc.db.clone())
+    head.push("` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\n")
+    head.push("USE `")
+    head.push(sc.db.clone())
+    head.push("`;\n")
+    wput_str(mut w, head)
+    let uq_n: u64 = 0
+    let fk_n: u64 = 0
+    let ck_n: u64 = 0
+    for ti in 0..sc.tables.len() {
+        let lines: Vec<str> = []
+        for ci in 0..sc.tables[ti].cols.len() {
+            let col = sc.tables[ti].cols[ci]
+            let line = "  `"
+            line.push(col.name.clone())
+            line.push("` ")
+            line.push(sql_type(col))
+            line.push(if col.nullable > 0 { " NULL" }
+                      else { " NOT NULL" })
+            lines.push(line)
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            if sc.tables[ti].cols[ci].pk {
+                let line = "  PRIMARY KEY (`"
+                line.push(sc.tables[ti].cols[ci].name.clone())
+                line.push("`)")
+                lines.push(line)
+            }
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            let col = sc.tables[ti].cols[ci]
+            if col.unique {
+                uq_n += 1
+                let line = "  UNIQUE KEY `"
+                line.push(constraint_name("uq_", uq_n))
+                line.push("` (`")
+                line.push(col.name.clone())
+                line.push("`)")
+                lines.push(line)
+            }
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            let col = sc.tables[ti].cols[ci]
+            if col.gen == G_FK {
+                fk_n += 1
+                let line = "  CONSTRAINT `"
+                line.push(constraint_name("fk_", fk_n))
+                line.push("` FOREIGN KEY (`")
+                line.push(col.name.clone())
+                line.push("`) REFERENCES `")
+                line.push(col.fk_table.clone())
+                line.push("` (`")
+                line.push(col.fk_col.clone())
+                line.push("`)")
+                lines.push(line)
+            }
+        }
+        for ci in 0..sc.tables[ti].cols.len() {
+            let col = sc.tables[ti].cols[ci]
+            if col.gen == G_RANGE {
+                ck_n += 1
+                let line = "  CONSTRAINT `"
+                line.push(constraint_name("ck_", ck_n))
+                line.push("` CHECK (`")
+                line.push(col.name.clone())
+                line.push("` BETWEEN ")
+                line.push(bound_literal(col, col.range_lo))
+                line.push(" AND ")
+                line.push(bound_literal(col, col.range_hi))
+                line.push(")")
+                lines.push(line)
+            }
+        }
+        let out = "CREATE TABLE `"
+        out.push(sc.tables[ti].name.clone())
+        out.push("` (\n")
+        for li in 0..lines.len() {
+            out.push(lines[li].clone())
+            out.push(if li + 1 < lines.len() { ",\n" } else { "\n" })
+        }
+        // utf8mb4_bin: enum labels / unique values differing
+        // only by case or accent stay distinct and round-trip
+        // exactly, instead of folding under a _ci collation.
+        out.push(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;\n")
+        wput_str(mut w, out)
+    }
+}
+
+// ---------- value generation ----------
+
+// Draw order per column per row (the determinism contract):
+// first the nullable draw when nullable>0 (bounded(100) <
+// nullable means NULL, and then no generator draw happens);
+// then the generator draw(s): one bounded draw for uniform
+// range/fk/pick/enum, two for dist=skew, none for seq and
+// template (pure functions of the row number).
+fn render_value(mut col: Column, row: u64,
+                mut out: std.bytes.Bytes,
+                mut scratch: std.bytes.Bytes) {
+    if col.nullable > 0 {
+        if rng_bounded(mut col.rng, 100) < col.nullable {
+            out.push_str("NULL")
+            return
+        }
+    }
+    if col.gen == G_SEQ {
+        out.push_i64(unbits(addw(bits(col.seq_start), row)))
+        return
+    }
+    if col.gen == G_TEMPLATE {
+        scratch.clear()
+        let i: u64 = 0
+        while i < col.template.len() {
+            if col.template.byte(i) == 123 {
+                scratch.push_u64(row + 1)
+                i += 5
+            } else {
+                scratch.push_byte(col.template.byte(i))
+                i += 1
+            }
+        }
+        let rendered = (try scratch.to_str()).ok() ?? ""
+        escape_into(mut out, rendered)
+        return
+    }
+    if col.gen == G_PICK || col.gen == G_ENUM {
+        let count = if col.gen == G_PICK { col.pick_vals.len() }
+                    else { col.enum_vals.len() }
+        let idx: u64 = 0
+        if col.has_weights {
+            let draw = rng_bounded(mut col.rng, col.weight_total)
+            let acc: u64 = 0
+            idx = count - 1
+            for i in 0..count {
+                acc += col.weights[i]
+                if draw < acc { idx = i; break }
+            }
+        } else {
+            idx = rng_bounded(mut col.rng, count)
+        }
+        if col.gen == G_PICK {
+            escape_into(mut out, col.pick_vals[idx].clone())
+        } else {
+            escape_into(mut out, col.enum_vals[idx].clone())
+        }
+        return
+    }
+    if col.gen == G_FK {
+        let off = if col.dist == DIST_SKEW {
+            rng_skew(mut col.rng, col.fk_parent_rows)
+        } else {
+            rng_bounded(mut col.rng, col.fk_parent_rows)
+        }
+        out.push_i64(unbits(addw(bits(col.fk_parent_start), off)))
+        return
+    }
+    // G_RANGE. Span computed in wrapping u64 so the full i64
+    // range works: span 0 means 2^64 values, drawn raw.
+    let span = addw(subw(bits(col.range_hi), bits(col.range_lo)), 1)
+    let off: u64 = 0
+    if span == 0 {
+        off = rng_next(mut col.rng)
+        if col.dist == DIST_SKEW {
+            let second = rng_next(mut col.rng)
+            if second < off { off = second }
+        }
+    } else if col.dist == DIST_SKEW {
+        off = rng_skew(mut col.rng, span)
+    } else {
+        off = rng_bounded(mut col.rng, span)
+    }
+    let v = unbits(addw(bits(col.range_lo), off))
+    if col.typ == T_DECIMAL {
+        format_decimal_into(mut out, v, col.dec_s)
+    } else if col.typ == T_DATE {
+        out.push_byte(39u8)
+        format_date_into(mut out, v)
+        out.push_byte(39u8)
+    } else {
+        out.push_i64(v)
+    }
+}
+
+fn insert_header(table: Table) -> str {
+    let s = "INSERT INTO `"
+    s.push(table.name.clone())
+    s.push("` (")
+    for ci in 0..table.cols.len() {
+        if ci > 0 { s.push(", ") }
+        s.push("`")
+        s.push(table.cols[ci].name.clone())
+        s.push("`")
+    }
+    s.push(") VALUES\n")
+    s
+}
+
+// Stream all rows. One rendered row is held at a time so the
+// chunk decision (500 rows / ~1MiB per statement) can be made
+// before the row is written; a single row larger than the
+// byte cap forms a statement on its own.
+fn generate(mut w: Writer, mut sc: Schema, seed: u64)
+        needs { std.sys.Fs } {
+    for ti in 0..sc.tables.len() {
+        for ci in 0..sc.tables[ti].cols.len() {
+            sc.tables[ti].cols[ci].rng = stream_seed(
+                seed, sc.tables[ti].name.clone(),
+                sc.tables[ti].cols[ci].name.clone())
+        }
+    }
+    let rowbuf = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    for ti in 0..sc.tables.len() {
+        let header = insert_header(sc.tables[ti])
+        let chunk_rows: u64 = 0
+        let stmt_bytes: u64 = 0
+        for row in 0..sc.tables[ti].rows {
+            rowbuf.clear()
+            rowbuf.push_byte(40u8)
+            for ci in 0..sc.tables[ti].cols.len() {
+                if ci > 0 { rowbuf.push_str(", ") }
+                render_value(mut sc.tables[ti].cols[ci], row,
+                             mut rowbuf, mut scratch)
+            }
+            rowbuf.push_byte(41u8)
+            if chunk_rows > 0
+                && (chunk_rows >= CHUNK_ROWS
+                    || stmt_bytes + rowbuf.len() + 2 > CHUNK_BYTES) {
+                wput_str(mut w, ";\n")
+                chunk_rows = 0
+            }
+            if chunk_rows == 0 {
+                wput_str(mut w, header)
+                stmt_bytes = header.len()
+            } else {
+                wput_str(mut w, ",\n")
+                stmt_bytes += 2
+            }
+            wput(mut w, rowbuf.view_of())
+            stmt_bytes += rowbuf.len()
+            chunk_rows += 1
+            if w.failed { return }
+        }
+        if chunk_rows > 0 { wput_str(mut w, ";\n") }
+        if w.failed { return }
+    }
+}
+
+// ---------- CLI ----------
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "usage: forge --schema FILE --seed N --out FILE [--force]")
+}
+
+fn refuse(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    2u8
+}
+
+// First free exclusive temp name beside --out, or ("", .None)
+// after 100 attempts.
+fn create_temp(out_path: str, attempt: u64)
+        -> (str, Option<std.os.Fd>) needs { std.sys.Fs } {
+    if attempt >= 100 { return ("", .None) }
+    let cand = out_path.clone()
+    cand.push(".forge-tmp")
+    if attempt > 0 {
+        cand.push(".")
+        std.text.push_u64(mut cand, attempt)
+    }
+    let fd = try {
+        std.sys.Fs.open(cand.clone(), std.sys.OpenHow.CreateNew)?
+    } catch { std.sys.IoError { .. } => {
+        return create_temp(out_path, attempt + 1)
+    } }
+    (cand, .Some(move fd))
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _r = try { std.sys.Fs.remove(path)?; true }
+             catch { std.sys.IoError { .. } => false }
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = try { std.sys.Fs.stat(a)? }
+             catch { std.sys.IoError { .. } => return false }
+    let sb = try { std.sys.Fs.stat(b)? }
+             catch { std.sys.IoError { .. } => return false }
+    sa.inode != 0 && sa.inode == sb.inode && sa.dev == sb.dev
+}
+
+fn run(args: Vec<str>) -> u8
+        needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let wrote = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(
+                "usage: forge --schema FILE --seed N --out FILE [--force]\n"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        return if wrote { 0u8 } else { 2u8 }
+    }
+    let schema_path = ""
+    let out_path = ""
+    let seed: u64 = 0
+    let seen_seed = false
+    let force = false
+    let ai: u64 = 0
+    while ai < args.len() {
+        let a = args[ai].clone()
+        if a == "--force" {
+            if force { usage(); return 2u8 }
+            force = true
+            ai += 1
+        } else if a == "--schema" || a == "--out" || a == "--seed" {
+            if ai + 1 >= args.len() { usage(); return 2u8 }
+            let v = args[ai + 1].clone()
+            if a == "--schema" {
+                if schema_path != "" || v == "" {
+                    usage(); return 2u8
+                }
+                schema_path = v
+            } else if a == "--out" {
+                if out_path != "" || v == "" {
+                    usage(); return 2u8
+                }
+                out_path = v
+            } else {
+                if seen_seed { usage(); return 2u8 }
+                let (ok, n) = parse_u64_strict(v)
+                if !ok {
+                    return refuse(
+                        "error: --seed needs an unsigned 64-bit integer (closed)")
+                }
+                seen_seed = true
+                seed = n
+            }
+            ai += 2
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    if schema_path == "" || out_path == "" || !seen_seed {
+        usage()
+        return 2u8
+    }
+    if schema_path == out_path {
+        return refuse(
+            "error: --schema and --out are the same path (closed)")
+    }
+    // Read and fully validate the schema before touching the
+    // output path at all: a schema refusal creates nothing.
+    let st = try { std.sys.Fs.stat(schema_path.clone())? }
+             catch { std.sys.IoError { .. } => {
+                 let msg = "error: cannot read schema "
+                 msg.push(schema_path.clone())
+                 msg.push(" (closed)")
+                 return refuse(msg)
+             } }
+    if st.kind != std.sys.FileKind.File {
+        return refuse("error: --schema is not a regular file (closed)")
+    }
+    if st.len > MAX_SCHEMA_BYTES {
+        return refuse("error: schema file over 4MiB (closed)")
+    }
+    let data = try { std.sys.Fs.read(schema_path.clone())? }
+               catch { std.sys.IoError { .. } => {
+                   let msg = "error: cannot read schema "
+                   msg.push(schema_path.clone())
+                   msg.push(" (closed)")
+                   return refuse(msg)
+               } }
+    if data.len() > MAX_SCHEMA_BYTES {
+        return refuse("error: schema file over 4MiB (closed)")
+    }
+    let schema_sha = sha256_hex(data)
+    let sc = parse_schema(data)
+    if sc.err != "" { return refuse(sc.err.clone()) }
+    if !validate_schema(mut sc) { return refuse(sc.err.clone()) }
+    if same_file(schema_path.clone(), out_path.clone()) {
+        return refuse(
+            "error: --schema and --out are the same file (closed)")
+    }
+    let out_st = try { std.sys.Fs.stat(out_path.clone())? }
+                 catch { std.sys.IoError { .. } => {
+                     std.sys.Stat {
+                         kind: std.sys.FileKind.Other, len: 0,
+                         modified: std.time.Timestamp { ns: 0 },
+                         inode: 0 }
+                 } }
+    let out_exists = try { std.sys.Fs.exists(out_path.clone())? }
+                     catch { std.sys.IoError { .. } => false }
+    if out_exists && out_st.kind != std.sys.FileKind.File {
+        return refuse(
+            "error: --out exists and is not a regular file (closed)")
+    }
+    if out_exists && !force {
+        let msg = "error: --out already exists: "
+        msg.push(out_path.clone())
+        msg.push(" (closed; pass --force to replace it)")
+        return refuse(msg)
+    }
+    // Exclusive 0600 temp beside --out (same directory, so the
+    // final rename is atomic on one filesystem). Predictable
+    // names are safe here: CreateNew refuses to follow or
+    // truncate anything that already exists, including a
+    // planted symlink, and we step to the next name.
+    let (temp_path, temp_fd) = create_temp(out_path.clone(), 0)
+    let .Some(open_fd) = move temp_fd else {
+        return refuse(
+            "error: cannot create a temp file beside --out (closed)")
+    }
+    let w = Writer {
+        fd: open_fd, buf: std.bytes.Bytes.new(),
+        failed: false, total: 0 }
+    let mok = try { std.sys.set_file_mode(w.fd, 384u32)?; true }
+              catch { std.sys.IoError { .. } => false }
+    let vok = false
+    if mok {
+        let fst = try { std.sys.Fs.stat_fd(w.fd)? }
+                  catch { std.sys.IoError { .. } => {
+                      std.sys.Stat {
+                          kind: std.sys.FileKind.Other, len: 0,
+                          modified: std.time.Timestamp { ns: 0 },
+                          inode: 0 }
+                  } }
+        vok = fst.kind == std.sys.FileKind.File
+            && fst.mode % 512 == 384
+    }
+    if !mok || !vok {
+        let _c = try { std.sys.Fs.close(move w.fd)?; true }
+                 catch { std.sys.IoError { .. } => false }
+        remove_quiet(temp_path.clone())
+        return refuse(
+            "error: cannot make the temp file private 0600 (closed)")
+    }
+    write_ddl(mut w, sc, seed, schema_sha.clone())
+    generate(mut w, mut sc, seed)
+    wflush(mut w)
+    let bytes_written = w.total
+    let write_failed = w.failed
+    let cok = try { std.sys.Fs.close(move w.fd)?; true }
+              catch { std.sys.IoError { .. } => false }
+    if write_failed || !cok {
+        remove_quiet(temp_path.clone())
+        return refuse(
+            "error: cannot write output; nothing was replaced (closed)")
+    }
+    if !force {
+        let now_exists = try {
+            std.sys.Fs.exists(out_path.clone())?
+        } catch { std.sys.IoError { .. } => true }
+        if now_exists {
+            remove_quiet(temp_path.clone())
+            return refuse(
+                "error: --out appeared during generation; it was left untouched (closed)")
+        }
+    }
+    let renamed = try {
+        std.sys.Fs.rename(temp_path.clone(), out_path.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        remove_quiet(temp_path.clone())
+        let msg = "error: cannot move output into place at "
+        msg.push(out_path.clone())
+        msg.push("; nothing was replaced (closed)")
+        return refuse(msg)
+    }
+    let total_rows: u64 = 0
+    for ti in 0..sc.tables.len() { total_rows += sc.tables[ti].rows }
+    let receipt = "tables="
+    std.text.push_u64(mut receipt, sc.tables.len())
+    receipt.push(" rows=")
+    std.text.push_u64(mut receipt, total_rows)
+    receipt.push(" bytes=")
+    std.text.push_u64(mut receipt, bytes_written)
+    receipt.push(" seed=")
+    std.text.push_u64(mut receipt, seed)
+    receipt.push(" schema_sha256=")
+    receipt.push(schema_sha)
+    receipt.push("\n")
+    let wrote = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(receipt))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.Stdio.eprintln(
+            "error: output was written but the receipt could not be printed")
+        return 2u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        run(std.os.args())
+    }
+}
+
+// ---------- unit tests ----------
+
+fn parse_str(s: str) -> Schema {
+    parse_schema(std.bytes.of_str(s))
+}
+
+test "prng determinism and bounded sampling" {
+    let a: u64 = 12345
+    let b: u64 = 12345
+    let c: u64 = 54321
+    let differs = false
+    for _i in 0..1000 {
+        let x = rng_next(mut a)
+        let y = rng_next(mut b)
+        assert x == y
+        if x != rng_next(mut c) { differs = true }
+    }
+    assert differs
+    let s: u64 = 99
+    for _i in 0..10000 {
+        assert rng_bounded(mut s, 7) < 7
+        assert rng_bounded(mut s, 1) == 0
+        assert rng_skew(mut s, 100) < 100
+    }
+    // stream seeds key on names, not positions
+    assert stream_seed(42, "t", "a") == stream_seed(42, "t", "a")
+    assert stream_seed(42, "t", "a") != stream_seed(42, "t", "b")
+    assert stream_seed(42, "t", "a") != stream_seed(42, "u", "a")
+    assert stream_seed(42, "t", "a") != stream_seed(43, "t", "a")
+    // zero-byte separator: ab.c and a.bc are different streams
+    assert stream_seed(42, "ab", "c") != stream_seed(42, "a", "bc")
+}
+
+test "dates" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert format_date(0) == "1970-01-01"
+    assert valid_date(2024, 2, 29)
+    assert !valid_date(2023, 2, 29)
+    assert valid_date(2000, 2, 29)
+    assert !valid_date(1900, 2, 29)
+    assert !valid_date(2024, 4, 31)
+    assert !valid_date(999, 1, 1)
+    let (ok, days) = parse_date("2024-02-29")
+    assert ok
+    assert format_date(days) == "2024-02-29"
+    let (bad, _z) = parse_date("2023-02-29")
+    assert !bad
+    let (bad2, _z2) = parse_date("2024-2-9")
+    assert !bad2
+    for y in 1000..10000 {
+        let d0 = days_from_civil(y.to_i64(), 2, 28)
+        let (ry, rm, rd) = civil_from_days(d0)
+        assert ry == y.to_i64() && rm == 2 && rd == 28
+    }
+}
+
+test "decimal exact formatting" {
+    assert format_decimal(12345, 2) == "123.45"
+    assert format_decimal(-5, 2) == "-0.05"
+    assert format_decimal(100, 0) == "100"
+    assert format_decimal(0, 3) == "0.000"
+    assert format_decimal(-1000000, 2) == "-10000.00"
+    assert format_decimal(7, 4) == "0.0007"
+    let (ok, v) = parse_decimal_scaled("-12.3", 2)
+    assert ok && v == -1230
+    let (ok2, v2) = parse_decimal_scaled("5000.00", 2)
+    assert ok2 && v2 == 500000
+    let (bad, _z) = parse_decimal_scaled("1.234", 2)
+    assert !bad
+    let (bad2, _z2) = parse_decimal_scaled(".5", 2)
+    assert !bad2
+    let (bad3, _z3) = parse_decimal_scaled("5.", 2)
+    assert !bad3
+    let (bad4, _z4) = parse_decimal_scaled("+5", 2)
+    assert !bad4
+    // packed storage sizes for the row-width sums
+    assert decimal_bytes(18, 2) == 9
+    assert decimal_bytes(18, 9) == 8
+    assert decimal_bytes(10, 2) == 5
+    assert decimal_bytes(5, 2) == 3
+    assert decimal_bytes(1, 0) == 1
+    assert decimal_bytes(18, 18) == 8
+}
+
+test "escaping and identifiers" {
+    assert escape_str("plain") == "'plain'"
+    assert escape_str("a'b") == "'a''b'"
+    assert escape_str("a\\b") == "'a\\\\b'"
+    assert escape_str("") == "''"
+    assert ident_ok("abc_123")
+    assert ident_ok("_x")
+    assert !ident_ok("Abc")
+    assert !ident_ok("1abc")
+    assert !ident_ok("a-b")
+    assert !ident_ok("")
+    let (ok, v) = parse_i64_strict("-9223372036854775808")
+    assert ok && v == unbits(9223372036854775808)
+    let (bad, _z) = parse_i64_strict("9223372036854775808")
+    assert !bad
+    let (bad2, _z2) = parse_u64_strict("-1")
+    assert !bad2
+}
+
+test "schema parse accept and refuse" {
+    let good = parse_str(
+        "database d\ntable t rows=10\n  column id bigint pk\n  column e varchar(50) unique template=u{row}@x.test\nend\n")
+    assert good.err == ""
+    assert validate_schema(mut good)
+    let cases: Vec<str> = [
+        // unique pick is not guaranteed by construction
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c varchar(9) unique pick=a|b\nend\n",
+        // fk to a later table
+        "database d\ntable a rows=10\n  column id bigint pk\n  column b_id bigint fk=b.id\nend\ntable b rows=10\n  column id bigint pk\nend\n",
+        // weights count mismatch
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c enum(x,y) weights=1\nend\n",
+        // template rendered too long for varchar
+        "database d\ntable t rows=100000\n  column id bigint pk\n  column c varchar(5) template=user{row}\nend\n",
+        // unknown attribute
+        "database d\ntable t rows=10\n  column id bigint pk sparkly\nend\n",
+        // unknown placeholder
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c varchar(50) template=u{uuid}\nend\n",
+        // range lo > hi
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c int range=9..1\nend\n",
+        // duplicate column
+        "database d\ntable t rows=10\n  column id bigint pk\n  column id bigint pk\nend\n",
+        // no generator
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c int\nend\n",
+        // bad date bound
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c date range=2023-02-29..2024-01-01\nend\n",
+        // decimal range beyond precision
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c decimal(4,2) range=0.00..100.00\nend\n",
+        // pk nullable
+        "database d\ntable t rows=10\n  column id bigint pk nullable=5\nend\n",
+        // unique text (MySQL error 1170)
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c text unique template=u{row}\nend\n",
+        // two pk columns (composite unsupported)
+        "database d\ntable t rows=10\n  column a bigint pk\n  column b bigint pk\nend\n"
+    ]
+    for i in 0..cases.len() {
+        let sc = parse_str(cases[i].clone())
+        if sc.err == "" {
+            assert !validate_schema(mut sc)
+        }
+        assert sc.err != ""
+    }
+}

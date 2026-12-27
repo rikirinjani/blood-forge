@@ -1,0 +1,5 @@
+Package {
+    name: "forge"
+    version: "0.1.0"
+    entry: "forge.main"
+}

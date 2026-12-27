@@ -1,0 +1,30 @@
+# Example shop schema: customers, orders, order items.
+database shop
+
+table customers rows=2000
+  column id bigint pk
+  column email varchar(120) unique template=user{row}@example.test
+  column name varchar(80) pick=Ada|Bima|Citra|Dewi|Eko|Fitri|Gilang|Hana
+  column country varchar(2) pick=ID|SG|MY|TH weights=70,10,10,10
+  column segment enum(free,plus,pro) weights=80,15,5
+  column balance decimal(12,2) range=0.00..5000.00
+  column active bool range=0..1
+  column created_on date range=2023-01-01..2025-12-31
+end
+
+table orders rows=20000
+  column id bigint pk
+  column customer_id bigint fk=customers.id dist=skew
+  column status enum(pending,paid,shipped,cancelled) weights=10,60,25,5
+  column total decimal(12,2) range=1.00..999.99
+  column ordered_on date range=2024-01-01..2025-12-31
+  column note varchar(200) nullable=30 template=note-{row}
+end
+
+table order_items rows=50000
+  column id bigint pk
+  column order_id bigint fk=orders.id dist=skew
+  column sku varchar(32) template=SKU-{row}
+  column qty int range=1..5
+  column price decimal(10,2) range=0.50..250.00
+end
