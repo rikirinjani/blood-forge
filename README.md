@@ -1,16 +1,14 @@
 # blood-forge
 
 Status: experimental, import tested externally, not published.
-The v4 output was imported with the normal client into MySQL
-8.0.46 and 8.4.6 and MariaDB 10.11.14 and 11.8.3 (and into
-MariaDB 11.8.9 in bootstrap mode): zero warnings, exact
-round-trip values, including the shop example and hundreds of
-random and size-limit schemas. v5 (this version) adds the
-reserved-name refusals, the multi-byte template-typo refusal
-and the `autocommit = 1` header line from that review; those
-three fixes were reviewer-tested in scratch/edited form and
-are gate-covered here, but a full v5 server re-import is
-still the reviewers' to run.
+The v5 output (this version) was imported with the normal
+client into MySQL 8.0.46 and 8.4.6 and MariaDB 10.11.14 and
+11.8.3 (and into MariaDB 11.8.9 in bootstrap mode): zero
+warnings, exact round-trip values, including the shop example
+at two seeds, hundreds of random and size-limit schemas, and
+a 1M-row child table. v5 adds the reserved-name refusals, the
+multi-byte template-typo refusal and the `autocommit = 1`
+header line.
 
 ## What
 
@@ -267,3 +265,7 @@ of row count: the gate's 1M- and 10M-row runs both peak at
 - `examples/shop.forge` — customers/orders/order_items with FKs,
   unique email template, weighted enums, skew FKs, nullable,
   decimal and date columns.
+
+## License
+
+MIT — see LICENSE.
