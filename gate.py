@@ -392,7 +392,7 @@ end
                 "  column id bigint pk\n" + "".join(
                     f"  column c{i} text pick=x\n"
                     for i in range(200)) + "end\n"),
-            # Dots/Duet mixed row: 26 + 190*41 + 65*8 = 8336
+            # reviewers mixed row: 26 + 190*41 + 65*8 = 8336
             "190 text + 65 bigint mixed row": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -401,7 +401,7 @@ end
                 + "".join(
                     f"  column b{i} bigint range=0..9\n"
                     for i in range(65)) + "end\n"),
-            # Duet gate edge, over side: 26+190*41+39*8=8128
+            # Reviewer gate edge, over side: 26+190*41+39*8=8128
             "190 text + 39 bigint (inline sum 8128)": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -728,7 +728,7 @@ end
                     "  column id bigint pk\n" + cols + "end\n")
 
         accept_cases = {
-            # Duet gate edge, under side: 26+190*41+38*8=8120
+            # Reviewer gate edge, under side: 26+190*41+38*8=8120
             "190 text + 38 bigint (inline sum 8120)": wide_schema(
                 "".join(f"  column t{i} text pick=x\n"
                         for i in range(190))
