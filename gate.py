@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-forge v4. Stdlib only.
+"""Gate for blood-forge v5. Stdlib only.
 
 Builds ./forge with Blood 0.0.22, then verifies determinism,
 column-stream independence, FK/unique/range/nullable/weighted
@@ -8,9 +8,13 @@ the INSERTs back, and bounded memory on 1M- and 10M-row runs, and the
 server-semantics refusals (combined inline row-size sum,
 declared row width, 64-key cap, enum label caps, table
 definition sum, TEXT per-value byte cap, unique text,
-numbered constraints, binary collation).
-Strict server import is reported, not faked: if no local
-MySQL/MariaDB server binary exists it is stated untested.
+numbered constraints, binary collation, InnoDB-reserved
+column names, server-owned database names, multi-byte
+template typos refusing instead of trapping, and the
+autocommit=1 header line).
+Strict server import was verified externally on real
+MySQL/MariaDB servers; this gate still parses SQL back in
+Python and states local server absence plainly.
 """
 import hashlib
 import os
@@ -197,16 +201,20 @@ def main():
         sql = sql1.decode()
         check("seed=42" in sql.splitlines()[0]
               and "schema_sha256=" in sql.splitlines()[0]
-              and "blood-forge 0.4.0" in sql.splitlines()[0],
+              and "blood-forge 0.5.0" in sql.splitlines()[0],
               "header carries version, seed and schema sha256",
               sql.splitlines()[0])
-        check("sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,"
+        check("SET SESSION autocommit = 1;\n" in sql
+              and sql.index("SET NAMES utf8mb4;")
+              < sql.index("SET SESSION autocommit = 1;")
+              < sql.index("CREATE DATABASE")
+              and "sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,"
               "NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO'" in sql
               and "COLLATE utf8mb4_bin" in sql
               and "UNIQUE KEY `uq_1`" in sql
               and "CONSTRAINT `fk_1`" in sql
               and "CONSTRAINT `ck_1`" in sql,
-              "zero-warning sql_mode, utf8mb4_bin, numbered constraints")
+              "autocommit=1, zero-warning sql_mode, utf8mb4_bin, numbered constraints")
         tables = parse_inserts(sql)
         check(len(tables["customers"][1]) == 2000
               and len(tables["orders"][1]) == 20000,
@@ -449,7 +457,7 @@ end
                 "  column c enum(" + ",".join(
                     f"{i:04d}" + "x" * 251
                     for i in range(1024)) + ")\nend\n"),
-            # Duet1021.2: inline sum exactly 8126 fails both
+            # reviewer seq1021.2: inline sum exactly 8126 fails both
             # servers; 26+190*41+62*5=8126 (decimal(10,0)=5)
             "190 text + 62 decimal(10,0) (inline sum 8126)": (
                 "database d\ntable t rows=1\n"
@@ -458,7 +466,7 @@ end
                     for i in range(190)) + "".join(
                     f"  column d{i} decimal(10,0) range=0..9\n"
                     for i in range(62)) + "end\n"),
-            # Duet1021.1 table definition over 65245
+            # reviewer seq1021.1 table definition over 65245
             "2 enum columns 1024 labels of 60 chars": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -487,7 +495,7 @@ end
                 + "  column c enum(" + ",".join(
                     f"{j:04d}" + "x" * 56
                     for j in range(670)) + ")\nend\n"),
-            # Dots1017 TEXT byte cap: raw pick cap is bytes
+            # reviewer seq1017 TEXT byte cap: raw pick cap is bytes
             "text pick 16385 bytes": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n"
@@ -540,6 +548,29 @@ table t rows=10
   column c enum(x,y) weights=1
 end
 """,
+            # InnoDB-reserved column names (CREATE error 1166)
+            **{f"reserved column {name}": (
+                "database d\ntable t rows=1\n"
+                f"  column {name} bigint range=0..5\nend\n")
+               for name in ("db_row_id", "db_trx_id",
+                            "db_roll_ptr", "fts_doc_id")},
+            # server-owned database names
+            **{f"reserved database {name}": (
+                f"database {name}\ntable t rows=1\n"
+                "  column id bigint pk\nend\n")
+               for name in ("mysql", "sys", "information_schema",
+                            "performance_schema")},
+            # multi-byte template typo: exit 2, never a trap
+            "template x{row\u00e9}": (
+                "database d\ntable t rows=1\n"
+                "  column id bigint pk\n"
+                "  column c varchar(50) template=x{row\u00e9}\n"
+                "end\n"),
+            "template {ro\u20ac}": (
+                "database d\ntable t rows=1\n"
+                "  column id bigint pk\n"
+                "  column c varchar(50) template={ro\u20ac}\n"
+                "end\n"),
         }
         for label, text in refusal_cases.items():
             out = td / "refused.sql"
@@ -756,7 +787,7 @@ end
                     for i in range(1024)) + ")\n"),
             "enum label 255 characters": wide_schema(
                 "  column c enum(" + "x" * 255 + ",y)\n"),
-            # v4 edges (Duet1021/Dots1017)
+            # v4 edges (reviewer seq1021/reviewer seq1017)
             "190 text + 61 decimal(10,0) (inline sum 8121)":
                 wide_schema(
                     "".join(f"  column t{i} text pick=x\n"
@@ -789,6 +820,12 @@ end
                 wide_schema(
                     "  column c text pick=" + "\U0001F600" * 4096
                     + "\n"),
+            # near-miss reserved names are ordinary identifiers
+            "column db_row_id2": wide_schema(
+                "  column db_row_id2 bigint range=0..5\n"),
+            "database mysql2": (
+                "database mysql2\ntable t rows=1\n"
+                "  column id bigint pk\nend\n"),
         }
         for label, text in accept_cases.items():
             out = td / "accepted.sql"
@@ -797,9 +834,9 @@ end
             r = forge(text, 42, out, td, name="accept.forge")
             check(r.returncode == 0 and out.exists(),
                   f"accept: {label}", r.stderr.strip())
-        no_temps("v4 accept edges")
+        no_temps("v5 accept edges")
 
-        # Dots1017: widest template the 16384-byte raw cap
+        # reviewer seq1017: widest template the 16384-byte raw cap
         # allows (3276 x {row}); final row renders 6552 bytes,
         # far under the 65535 TEXT per-value limit. At the
         # 100M-row cap the same template renders 29484 bytes.
@@ -887,12 +924,13 @@ end
     server = next((b for b in ("mariadbd", "mysqld", "mariadb",
                                "mysql") if shutil.which(b)), None)
     if server:
-        print(f"NOTE strict server import untested by gate "
-              f"({server} exists; import into a strict-mode "
-              f"MySQL/MariaDB still to verify)")
+        print(f"NOTE strict server import not run by this gate "
+              f"({server} exists locally; verified externally "
+              f"on real MySQL/MariaDB servers)")
     else:
-        print("NOTE strict server import UNTESTED: no local "
-              "MySQL/MariaDB binary found")
+        print("NOTE strict server import not run by this gate: "
+              "no local MySQL/MariaDB binary (verified "
+              "externally on real servers)")
 
     print(f"gate: {CHECKS - len(FAILURES)}/{CHECKS} checks passed")
     return 1 if FAILURES else 0

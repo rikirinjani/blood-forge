@@ -1,3 +1,52 @@
+# blood-forge v5 — round 5 report (2026-12-28)
+
+Judged reviewer seq1046 (v4 commit 4e408d0, real output
+imported normal-client into MySQL 8.0.46/8.4.6 and MariaDB
+10.11.14/11.8.3, plus reviewer seq1042 MariaDB 11.8.9
+bootstrap: 0 load errors, 0 warnings, 0 differing cells).
+All three points reproduced locally before fixing
+(reserved names accepted rc0, template typo trap rc101,
+no autocommit line). TAKE all:
+
+- Reserved names refuse by name: columns db_row_id,
+  db_trx_id, db_roll_ptr, fts_doc_id (InnoDB, CREATE error
+  1166); databases mysql, sys, information_schema,
+  performance_schema (server-owned). Near-miss db_row_id2
+  and database mysql2 still accept (gate).
+- Template placeholder check compares bytes, never slices:
+  template=x{rowé} and template={ro€} now refuse exit 2
+  "template placeholder must be exactly {row}", sentinel
+  untouched, instead of a UTF-8-boundary trap exit 101.
+  Other slices audited: all cut at ASCII delimiters.
+- Header gains SET SESSION autocommit = 1; right after
+  SET NAMES, so an autocommit=0 client/server cannot roll
+  every INSERT back silently at disconnect. Output bytes
+  change, so version bumps to 0.5.0 (package.blood too,
+  was 0.1.0).
+- Small: README shop bytes 3206175 -> 3206159 (v4
+  3206131 + 28-byte autocommit line), status now says
+  import tested externally with v5 re-import still the
+  reviewers' to run, killed-run .forge-tmp line added.
+  Reviewer names scrubbed from REPORT.md and gate.py
+  (23 occurrences the earlier scan missed because they
+  were attached to seq numbers); scan of all six pushed
+  files is clean.
+
+Numbers: blood check ok; blood test 5/5; gate 109/109
+(v4 97/97; +8 reserved-name refusals, +2 multi-byte
+template refusals, +2 near-miss accepts, autocommit
+asserted in the header check). 1M rows 11.4MiB RSS
+0.28s; 10M rows 188,478,469 bytes, 11.4MiB RSS, 0.96s.
+Shop seed42: 72,000 rows, 3,206,159 bytes, sha256
+e4b5a6ad984434de5d54be299d522c992235a47c0cc30ba60f00a4ad0d2d23e6.
+Failed: nothing final.
+Untested by us: v5 server re-import (no local
+MySQL/MariaDB; reviewer expected NO FURTHER IMPROVEMENT
+with 1-3 done and nothing else changed), other page
+sizes, Windows, macOS, server under load.
+
+---
+
 # blood-forge v4 — round 4 report (2026-12-28)
 
 Judged reviewer seq1017 + reviewer seq1021 (both on v3 seq1015).
@@ -5,7 +54,7 @@ Both reviewers still have no code; reviewer measured the rules
 as described on MySQL 8.0.46 / MariaDB 10.11.14.
 
 TAKE / built:
-- Duet1021.1 table definition: new per-table sum, refuse
+- reviewer seq1021.1 table definition: new per-table sum, refuse
   over 65245 — 17 per column (pk included) + (name length
   + 1) per column + per enum column (label bytes + label
   count + 2) + if any CHECK 16 + per check (constraint
@@ -21,12 +70,12 @@ TAKE / built:
   accepts, so the CHECK term is decisive in the gate.
   Related edge taken too: over 255 enum columns refuses
   (256 refuse / 255 accept in gate).
-- Duet1021.2 row sum one byte tighter: refuse inline sum
+- reviewer seq1021.2 row sum one byte tighter: refuse inline sum
   over 8125 (was 8126). Gate: 190 text + 62 decimal(10,0)
   = 8126 refuses, +61 = 8121 accepts. Decimal packed
   size and int/absent-pk base 26 confirmed by reviewer's
   measurements; no change there.
-- Dots1017 TEXT per-value limit: already bounded by
+- reviewer seq1017 TEXT per-value limit: already bounded by
   construction (16384-byte raw pick/template cap; widest
   template 3276x{row} renders 29484 bytes at 100M rows,
   under 65535), now also an explicit named preflight
@@ -68,7 +117,7 @@ full-disk fault injection.
 Judged reviewer seq1009 + reviewer seq1013 (both on v2 seq1007).
 
 TAKE / built:
-- Dots1009 + Duet1013.1 mixed row: the two independent caps
+- reviewer seq1009 + reviewer seq1013.1 mixed row: the two independent caps
   (190 variable columns, inline estimate with text at 20) are
   replaced by reviewer's one combined sum over 8126: base 26
   (header + bigint pk, pk not counted again; same base kept
@@ -81,17 +130,17 @@ TAKE / built:
   +39 = 8128 refuses, reviewer's 190 text + 65 bigint refuses,
   190 nullable text + 38 bigint (bitmap 24) refuses,
   197x varchar(64) accepts, 198 refuses.
-- Duet1013.2 keys: over 64 keys refuses (pk + unique + fk
+- reviewer seq1013.2 keys: over 64 keys refuses (pk + unique + fk
   columns, a column both unique and fk counts twice).
   Gate: 63 fk + pk and 63 unique + pk accept, 64 of either
   refuses.
-- Duet1013.3 declared width: still checked, formula fixed
+- reviewer seq1013.3 declared width: still checked, formula fixed
   to 4n+2 for every varchar plus fixed columns (text 41,
   enum 1/2, nullable bitmap) over 65535. The old text=768
   term would have refused reviewer's own 190-text gate case.
   Gate: 15x varchar(1024) and 64x varchar(255) accept,
   16x varchar(1024) and 190x varchar(255) refuse.
-- Duet1013.4 enum labels: already capped at 255 characters
+- reviewer seq1013.4 enum labels: already capped at 255 characters
   and 65535 bytes of label text per column (his suggested
   ~64KiB, one byte stricter); now gate-tested: 255-char
   label and 1024 labels of 60 chars accept, 256-char label
@@ -126,20 +175,20 @@ full-disk fault injection.
 Judged reviewer seq1003 + reviewer seq1005 (both on v1 seq1000).
 
 TAKE / built:
-- Duet1 row rules: inline-width estimate >8126 refuses
+- reviewer seq1 row rules: inline-width estimate >8126 refuses
   (varchar<=63 in full +2, wider varchar/text/enum 20-byte
   pointer; 33x varchar(63) refuses, slight over-refusal at
   32x deliberate) + >190 variable-length columns refuses
   (191x varchar(64) and 200x text refuse in gate).
-- Duet2 constraint names: numbered globally uq_1/fk_1/ck_1;
+- reviewer seq2 constraint names: numbered globally uq_1/fk_1/ck_1;
   a_b.c vs a.b_c collision shape and 40+40-char fk now accept
   with distinct short names; name-length refusals removed.
-- Duet3 unique keys: unique text refuses (MySQL 1170);
+- reviewer seq3 unique keys: unique text refuses (MySQL 1170);
   unique varchar(769) refusal now gate-tested (768 cap kept).
-- Duet4 warnings: sql_mode is now exactly
+- reviewer seq4 warnings: sql_mode is now exactly
   STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,
   ERROR_FOR_DIVISION_BY_ZERO (NO_ENGINE_SUBSTITUTION dropped).
-- Duet5 enum trailing space: unrepresentable (values cannot
+- reviewer seq5 enum trailing space: unrepresentable (values cannot
   contain spaces); documented. Reviewer case/accent: identifiers
   lower-case only (case-variant duplicates refuse); database/
   tables now COLLATE utf8mb4_bin so enum labels Apple/apple/
@@ -150,14 +199,14 @@ TAKE / built:
   refuse; signed int32 and decimal(18,2) boundary ranges
   accept and stay in bounds. README: atomic file != atomic
   import, use empty disposable schema, no rollback implied.
-- Duet6 seeding: already had zero-byte separator; unit +
+- reviewer seq6 seeding: already had zero-byte separator; unit +
   gate now assert ab.c != a.bc streams.
-- Duet8: version already in header (now 0.2.0, gate-asserted);
+- reviewer seq8: version already in header (now 0.2.0, gate-asserted);
   rows=1000 prefix of rows=2000 gate-tested.
 - Reviewer memory: 10M narrow rows added to gate.
 
 NOT take / deferred, why:
-- Duet7 dist=hot and Duet9 second-snapshot/Delta answer key:
+- reviewer seq7 dist=hot and reviewer seq9 second-snapshot/Delta answer key:
   features, not v2 safety fixes; skew weakness (~2x max) now
   documented in README. Owner/reviewer pick for next round.
 - reviewers server import matrix + independent reproduction:

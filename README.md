@@ -1,10 +1,16 @@
 # blood-forge
 
-Status: design finished, import untested. Both external reviewers
-said NO FURTHER IMPROVEMENT on the reported design/size rules
-(Common Room seq 1026, 1031); neither had the code, and importing
-Forge's real output into MySQL/MariaDB with zero warnings and an
-exact round trip has not been run yet. Not published.
+Status: experimental, import tested externally, not published.
+The v4 output was imported with the normal client into MySQL
+8.0.46 and 8.4.6 and MariaDB 10.11.14 and 11.8.3 (and into
+MariaDB 11.8.9 in bootstrap mode): zero warnings, exact
+round-trip values, including the shop example and hundreds of
+random and size-limit schemas. v5 (this version) adds the
+reserved-name refusals, the multi-byte template-typo refusal
+and the `autocommit = 1` header line from that review; those
+three fixes were reviewer-tested in scratch/edited form and
+are gate-covered here, but a full v5 server re-import is
+still the reviewers' to run.
 
 ## What
 
@@ -21,7 +27,7 @@ output.
 export PATH=$HOME/.blood/toolchains/v0.0.22:$PATH
 blood build . -o forge
 ./forge --schema examples/shop.forge --seed 42 --out shop.sql
-# tables=3 rows=72000 bytes=3206175 seed=42 schema_sha256=8deb0c...
+# tables=3 rows=72000 bytes=3206159 seed=42 schema_sha256=8deb0c...
 mysql < shop.sql        # import into a fresh database (see below)
 python3 gate.py         # full verification gate
 ```
@@ -33,11 +39,15 @@ existing `--out` untouched). An existing `--out` refuses unless
 `--force`; either way output is written to an exclusive 0600 temp
 file beside `--out` and renamed into place only on full success, so
 a refusal or a crash mid-generation never replaces or truncates the
-destination. The output file itself is mode 0600.
+destination. The output file itself is mode 0600. A run killed
+mid-generation can leave its `.forge-tmp` temp file beside
+`--out`; it is safe to delete.
 
 The SQL header records the generator version, seed, and schema
 sha256 (same seed + schema only promise same bytes for one
-generator version). The script sets `utf8mb4` with
+generator version). The script sets `SET SESSION autocommit = 1`
+(so a client or server configured with `autocommit=0` cannot
+silently roll every INSERT back at disconnect), `utf8mb4` with
 `utf8mb4_bin` collation (enum labels and unique values differing
 only by case or accent stay distinct and round-trip exactly,
 instead of folding under a `_ci` collation — Forge does not mimic
@@ -74,10 +84,14 @@ and discard it on failure; do not import over data you keep.
   generation, never float); `varchar(N)` at `N<=1024`; the bigint
   minimum value is refused as a range/seq bound (SQL literal edge).
 - Identifiers are `[a-z_][a-z0-9_]*`, at most 64 characters.
-- Strict server import is **untested** in the gate environment (no
-  local MySQL/MariaDB binary); the gate parses the SQL back in
-  Python instead. Import into a strict-mode server still needs
-  verification where a server is available.
+  The InnoDB-reserved column names `db_row_id`, `db_trx_id`,
+  `db_roll_ptr` and `fts_doc_id` refuse, as do the
+  server-owned database names `mysql`, `sys`,
+  `information_schema` and `performance_schema`.
+- The local gate has no MySQL/MariaDB binary and parses the
+  SQL back in Python; strict server import was verified
+  externally (see Status). Other page sizes, Windows, macOS
+  and a server under load are untested.
 
 ## Schema DSL
 

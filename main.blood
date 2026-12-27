@@ -1,6 +1,6 @@
 namespace forge
 
-// blood-forge v4 (Blood 0.0.22): generate a reproducible
+// blood-forge v5 (Blood 0.0.22): generate a reproducible
 // synthetic relational database (MySQL/MariaDB SQL) from a
 // schema file with explicit constraints. No customer data:
 // every value is derived from the schema and the seed.
@@ -29,7 +29,7 @@ namespace forge
 // refuses with a named reason. Composite PK/unique/FK and
 // self-referencing FKs are not supported in v1.
 
-const VERSION: str = "0.4.0"
+const VERSION: str = "0.5.0"
 const MAX_SCHEMA_BYTES: u64 = 4194304       // 4 MiB
 const MAX_TABLES: u64 = 256
 const MAX_COLS: u64 = 256                   // per table
@@ -80,6 +80,22 @@ fn ident_ok(s: str) -> bool {
         if !is_lower(b) && !is_digit(b) && b != 95 { return false }
     }
     true
+}
+
+// InnoDB reserves these column names (CREATE fails, error
+// 1166, on MySQL and MariaDB); refuse them by name.
+fn reserved_column(name: str) -> bool {
+    name == "db_row_id" || name == "db_trx_id"
+        || name == "db_roll_ptr" || name == "fts_doc_id"
+}
+
+// Server-owned database names: mysql/sys would silently
+// receive the tables; information_schema/performance_schema
+// fail on import. Refuse all four by name.
+fn reserved_database(name: str) -> bool {
+    name == "mysql" || name == "sys"
+        || name == "information_schema"
+        || name == "performance_schema"
 }
 
 // Unicode code points (varchar(N) counts characters, not
@@ -616,7 +632,12 @@ fn template_shape(t: str) -> (bool, u64, u64) {
     while i < t.len() {
         let b = t.byte(i)
         if b == 123 {
-            if i + 5 > t.len() || t[i..i + 5].clone() != "{row}" {
+            // Byte compare, never slice: a multi-byte
+            // character after "{" must refuse, not trap on a
+            // UTF-8 boundary.
+            if i + 5 > t.len() || t.byte(i + 1) != 114
+                || t.byte(i + 2) != 111 || t.byte(i + 3) != 119
+                || t.byte(i + 4) != 125 {
                 return (false, 0, 0)
             }
             holes += 1
@@ -647,6 +668,12 @@ fn parse_column(mut sc: Schema, toks: Vec<str>) -> bool {
         let msg = "error: bad column name "
         msg.push(name)
         msg.push(" (want [a-z_][a-z0-9_]*, <=64) (closed)")
+        return perr(mut sc, msg)
+    }
+    if reserved_column(name) {
+        let msg = "error: column name "
+        msg.push(name)
+        msg.push(" is reserved by InnoDB (closed)")
         return perr(mut sc, msg)
     }
     if sc.tables[ti].cols.len() >= MAX_COLS {
@@ -1160,6 +1187,13 @@ fn parse_schema(data: Vec<u8>) -> Schema {
                     "error: database needs one name [a-z_][a-z0-9_]*, <=64 (closed)")
                 return sc
             }
+            if reserved_database(toks[1].clone()) {
+                let msg = "error: database name "
+                msg.push(toks[1].clone())
+                msg.push(" is a server-owned database (closed)")
+                perr(mut sc, msg)
+                return sc
+            }
             seen_db = true
             sc.db = toks[1].clone()
         } else if !in_table && dir == "table" {
@@ -1594,6 +1628,10 @@ fn write_ddl(mut w: Writer, sc: Schema, seed: u64,
     head.push("\n")
     head.push("-- synthetic data only: every value derives from the schema and seed above.\n")
     head.push("SET NAMES utf8mb4;\n")
+    // A client/server with autocommit=0 would otherwise
+    // roll every INSERT back at disconnect, exit 0, no
+    // warning, tables present and empty.
+    head.push("SET SESSION autocommit = 1;\n")
     // Measured zero-warning strict set on MySQL 8.0;
     // STRICT_ALL_TABLES alone warns (3135).
     head.push("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO';\n")
@@ -2235,7 +2273,14 @@ test "schema parse accept and refuse" {
         // unique text (MySQL error 1170)
         "database d\ntable t rows=10\n  column id bigint pk\n  column c text unique template=u{row}\nend\n",
         // two pk columns (composite unsupported)
-        "database d\ntable t rows=10\n  column a bigint pk\n  column b bigint pk\nend\n"
+        "database d\ntable t rows=10\n  column a bigint pk\n  column b bigint pk\nend\n",
+        // InnoDB-reserved column name (CREATE error 1166)
+        "database d\ntable t rows=10\n  column db_row_id bigint range=0..5\nend\n",
+        // server-owned database name
+        "database mysql\ntable t rows=10\n  column id bigint pk\nend\n",
+        // multi-byte typo in template placeholder: refuse,
+        // never trap on a UTF-8 boundary
+        "database d\ntable t rows=10\n  column id bigint pk\n  column c varchar(50) template=x{rowé}\nend\n"
     ]
     for i in 0..cases.len() {
         let sc = parse_str(cases[i].clone())
