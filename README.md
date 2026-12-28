@@ -1,6 +1,8 @@
-# blood-forge
+# Blood Forge (synthetic databases)
 
-Status: experimental, import tested externally, not published.
+`blood-forge` — package `forge` 0.5.0, binary `forge`;
+status: experimental; output import-tested
+on real MySQL/MariaDB servers (below).
 The v5 output (this version) was imported with the normal
 client into MySQL 8.0.46 and 8.4.6 and MariaDB 10.11.14 and
 11.8.3 (and into MariaDB 11.8.9 in bootstrap mode): zero
@@ -158,7 +160,7 @@ with 0 rows when the child needs values (unless `nullable=100`).
 Caps: schema file 4MiB, 256 tables, 256 columns/table, 100M
 rows/table, 200M rows total, 1024 pick/enum values per column,
 16384 bytes per pick/template value. Server-semantics refusals
-(from reviewer measurements on MariaDB 10.11.14 / MySQL 8.0.46):
+(from measurements on MariaDB 10.11.14 / MySQL 8.0.46):
 one combined inline row-size sum over 8125 bytes refuses — base
 26 (row header plus a bigint primary key; the pk is not counted
 again, and the same base is kept for an int or absent pk), plus

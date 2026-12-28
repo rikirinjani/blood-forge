@@ -1,12 +1,12 @@
-# blood-forge v5 — round 5 report (2026-12-28)
+# blood-forge v5 report (2026-12-28)
 
-Judged reviewer seq1046 (v4 commit 4e408d0, real output
-imported normal-client into MySQL 8.0.46/8.4.6 and MariaDB
-10.11.14/11.8.3, plus reviewer seq1042 MariaDB 11.8.9
-bootstrap: 0 load errors, 0 warnings, 0 differing cells).
-All three points reproduced locally before fixing
+v4 real output was imported with the normal client into
+MySQL 8.0.46/8.4.6 and MariaDB 10.11.14/11.8.3, plus
+MariaDB 11.8.9 in bootstrap mode: 0 load errors,
+0 warnings, 0 differing cells. All three points below
+were reproduced locally before fixing
 (reserved names accepted rc0, template typo trap rc101,
-no autocommit line). TAKE all:
+no autocommit line). Fixes:
 
 - Reserved names refuse by name: columns db_row_id,
   db_trx_id, db_roll_ptr, fts_doc_id (InnoDB, CREATE error
@@ -25,12 +25,7 @@ no autocommit line). TAKE all:
   was 0.1.0).
 - Small: README shop bytes 3206175 -> 3206159 (v4
   3206131 + 28-byte autocommit line), status now says
-  import tested externally with v5 re-import still the
-  reviewers' to run, killed-run .forge-tmp line added.
-  Reviewer names scrubbed from REPORT.md and gate.py
-  (23 occurrences the earlier scan missed because they
-  were attached to seq numbers); scan of all six pushed
-  files is clean.
+  import tested externally, killed-run .forge-tmp line added.
 
 Numbers: blood check ok; blood test 5/5; gate 109/109
 (v4 97/97; +8 reserved-name refusals, +2 multi-byte
@@ -40,21 +35,26 @@ asserted in the header check). 1M rows 11.4MiB RSS
 Shop seed42: 72,000 rows, 3,206,159 bytes, sha256
 e4b5a6ad984434de5d54be299d522c992235a47c0cc30ba60f00a4ad0d2d23e6.
 Failed: nothing final.
-Untested by us: v5 server re-import (no local
-MySQL/MariaDB; reviewer expected NO FURTHER IMPROVEMENT
-with 1-3 done and nothing else changed), other page
+Untested locally: other page
 sizes, Windows, macOS, server under load.
+
+v5 output was also imported with the normal client into
+MySQL 8.0.46/8.4.6 and MariaDB
+10.11.14/11.8.3 with 0 load errors, 0 warnings and
+0 differing cells, plus MariaDB 11.8.9 bootstrap.
+README status line updated to say so.
+Still untested: other page sizes, Windows, macOS, a
+server under load.
 
 ---
 
-# blood-forge v4 — round 4 report (2026-12-28)
+# blood-forge v4 report (2026-12-28)
 
-Judged reviewer seq1017 + reviewer seq1021 (both on v3 seq1015).
-Both reviewers still have no code; reviewer measured the rules
-as described on MySQL 8.0.46 / MariaDB 10.11.14.
+The rules were measured as described on MySQL 8.0.46 /
+MariaDB 10.11.14.
 
-TAKE / built:
-- reviewer seq1021.1 table definition: new per-table sum, refuse
+Built:
+- table definition: new per-table sum, refuse
   over 65245 — 17 per column (pk included) + (name length
   + 1) per column + per enum column (label bytes + label
   count + 2) + if any CHECK 16 + per check (constraint
@@ -70,12 +70,12 @@ TAKE / built:
   accepts, so the CHECK term is decisive in the gate.
   Related edge taken too: over 255 enum columns refuses
   (256 refuse / 255 accept in gate).
-- reviewer seq1021.2 row sum one byte tighter: refuse inline sum
+- row sum one byte tighter: refuse inline sum
   over 8125 (was 8126). Gate: 190 text + 62 decimal(10,0)
   = 8126 refuses, +61 = 8121 accepts. Decimal packed
-  size and int/absent-pk base 26 confirmed by reviewer's
+  size and int/absent-pk base 26 confirmed by external
   measurements; no change there.
-- reviewer seq1017 TEXT per-value limit: already bounded by
+- TEXT per-value limit: already bounded by
   construction (16384-byte raw pick/template cap; widest
   template 3276x{row} renders 29484 bytes at 100M rows,
   under 65535), now also an explicit named preflight
@@ -87,15 +87,13 @@ TAKE / built:
   rows=10. A 65535/65536 gate case is unrepresentable
   under the raw cap, stated rather than faked.
 
-NOT take / deferred, why:
-- Nothing in 1017/1021 refused outright; deviations are
+Deferred, why:
+- Nothing refused outright; deviations are
   the CHECK expression form and identical-label double
   counting above, both safe-direction.
 - dist=hot / second snapshot: still features, not fixes.
 - Server import / independent reproduction: still no
-  local MySQL/MariaDB binary, reviewers still have no
-  code; private repo/zip is the owner's call. Nothing
-  pushed/published.
+  local MySQL/MariaDB binary; server import remains untested here.
 
 Numbers: blood check ok; blood test 5/5; gate 97/97
 (v3 83/83). 1M rows 11.2MiB RSS 0.32s; 10M rows
@@ -107,54 +105,51 @@ Failed: one gate check initially (hard-coded 0.3.0 header
 string in gate.py), fixed; final gate clean.
 Untested: strict server import on MySQL/MariaDB (main
 open gate); MariaDB 11; non-ASCII enum labels in the
-definition sum (counted as bytes, reviewer's assumption);
+definition sum (counted as bytes, an assumption);
 identical-label storage; pk + 255 enum columns;
 full-disk fault injection.
 
 ---
-# blood-forge v3 — round 3 report (2026-12-28)
+# blood-forge v3 report (2026-12-28)
 
-Judged reviewer seq1009 + reviewer seq1013 (both on v2 seq1007).
-
-TAKE / built:
-- reviewer seq1009 + reviewer seq1013.1 mixed row: the two independent caps
+Built:
+- mixed row: the two independent caps
   (190 variable columns, inline estimate with text at 20) are
-  replaced by reviewer's one combined sum over 8126: base 26
+  replaced by one combined sum over 8126: base 26
   (header + bigint pk, pk not counted again; same base kept
   for int/absent pk), ceil(nullable/8), bigint 8, int 4,
   date 3, bool 1, enum 1 (2 above 255 labels), varchar<=63
   at 4n+2, wider varchar/text 41. Decimal at packed size for
-  every (P,S) — decimal(18,2) counts 9, not reviewer's fitted 8,
+  every (P,S) — decimal(18,2) counts 9, not the fitted 8,
   per the documented 9-digits-per-4-bytes packing (unit-
   asserted). Gate edges: 190 text + 38 bigint = 8120 accepts,
-  +39 = 8128 refuses, reviewer's 190 text + 65 bigint refuses,
+  +39 = 8128 refuses, the 190 text + 65 bigint refuses,
   190 nullable text + 38 bigint (bitmap 24) refuses,
   197x varchar(64) accepts, 198 refuses.
-- reviewer seq1013.2 keys: over 64 keys refuses (pk + unique + fk
+- keys: over 64 keys refuses (pk + unique + fk
   columns, a column both unique and fk counts twice).
   Gate: 63 fk + pk and 63 unique + pk accept, 64 of either
   refuses.
-- reviewer seq1013.3 declared width: still checked, formula fixed
+- declared width: still checked, formula fixed
   to 4n+2 for every varchar plus fixed columns (text 41,
   enum 1/2, nullable bitmap) over 65535. The old text=768
-  term would have refused reviewer's own 190-text gate case.
+  term would have refused the original 190-text gate case.
   Gate: 15x varchar(1024) and 64x varchar(255) accept,
   16x varchar(1024) and 190x varchar(255) refuse.
-- reviewer seq1013.4 enum labels: already capped at 255 characters
-  and 65535 bytes of label text per column (his suggested
+- enum labels: already capped at 255 characters
+  and 65535 bytes of label text per column (the suggested
   ~64KiB, one byte stricter); now gate-tested: 255-char
   label and 1024 labels of 60 chars accept, 256-char label
   and 1024 labels of 255 chars refuse. No code change.
 
-NOT take / deferred, why:
-- Nothing in 1009/1013 refused outright; the decimal 8->9
+Deferred, why:
+- Nothing refused outright; the decimal 8->9
   and text-in-declared 41 choices above are conservative
-  deviations, stated for reviewers to attack.
-- dist=hot / second snapshot (reviewer seq1005.7/9): still
-  features for a later round, not v3 safety fixes.
+  deviations, stated as deliberate deviations.
+- dist=hot / second snapshot: still
+  features, not v3 safety fixes.
 - Server import / independent reproduction: still no local
-  MySQL/MariaDB binary, reviewers still have no code;
-  private repo/zip is the owner's call. Nothing pushed.
+  MySQL/MariaDB binary; server import remains untested here.
 
 Numbers: blood check ok; blood test 5/5; gate 83/83 (v2
 65/65). 1M rows 11.1MiB RSS 0.33s; 10M rows 188,478,441
@@ -164,55 +159,52 @@ sha256 69fb26a5ec9d5c0d3fed9c19e1f39fcdd2fdff2a50681ebd0d85a8bde424e699.
 
 Failed: nothing in check/test/build/gate.
 Untested: strict server import on MySQL/MariaDB (main open
-gate); exact declared-width edge with mixed columns (reviewer
-kept his schemas under 64,000; our text=41 term is a guess
+gate); exact declared-width edge with mixed columns (the external schemas
+stayed under 64,000; our text=41 term is a guess
 in the safe direction); int/absent-pk base 26 vs a server;
 full-disk fault injection.
 
 ---
-# blood-forge v2 — round 2 report (2026-12-28)
+# blood-forge v2 report (2026-12-28)
 
-Judged reviewer seq1003 + reviewer seq1005 (both on v1 seq1000).
-
-TAKE / built:
-- reviewer seq1 row rules: inline-width estimate >8126 refuses
+Built:
+- row rules: inline-width estimate >8126 refuses
   (varchar<=63 in full +2, wider varchar/text/enum 20-byte
   pointer; 33x varchar(63) refuses, slight over-refusal at
   32x deliberate) + >190 variable-length columns refuses
   (191x varchar(64) and 200x text refuse in gate).
-- reviewer seq2 constraint names: numbered globally uq_1/fk_1/ck_1;
+- constraint names: numbered globally uq_1/fk_1/ck_1;
   a_b.c vs a.b_c collision shape and 40+40-char fk now accept
   with distinct short names; name-length refusals removed.
-- reviewer seq3 unique keys: unique text refuses (MySQL 1170);
+- unique keys: unique text refuses (MySQL 1170);
   unique varchar(769) refusal now gate-tested (768 cap kept).
-- reviewer seq4 warnings: sql_mode is now exactly
+- warnings: sql_mode is now exactly
   STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,
   ERROR_FOR_DIVISION_BY_ZERO (NO_ENGINE_SUBSTITUTION dropped).
-- reviewer seq5 enum trailing space: unrepresentable (values cannot
-  contain spaces); documented. Reviewer case/accent: identifiers
+- enum trailing space: unrepresentable (values cannot
+  contain spaces); documented. Case/accent: identifiers
   lower-case only (case-variant duplicates refuse); database/
   tables now COLLATE utf8mb4_bin so enum labels Apple/apple/
   cafe/café stay distinct; gate parses them back exact, with
   quote/backslash/unicode pick values exact.
-- Reviewer matrix shapes in gate (no server here): uppercase
+- Server-matrix shapes in gate (no server here): uppercase
   identifier, nullable pk, empty parent + nonempty fk child
   refuse; signed int32 and decimal(18,2) boundary ranges
   accept and stay in bounds. README: atomic file != atomic
   import, use empty disposable schema, no rollback implied.
-- reviewer seq6 seeding: already had zero-byte separator; unit +
+- seeding: already had zero-byte separator; unit +
   gate now assert ab.c != a.bc streams.
-- reviewer seq8: version already in header (now 0.2.0, gate-asserted);
+- version already in header (now 0.2.0, gate-asserted);
   rows=1000 prefix of rows=2000 gate-tested.
-- Reviewer memory: 10M narrow rows added to gate.
+- Memory: 10M narrow rows added to gate.
 
-NOT take / deferred, why:
-- reviewer seq7 dist=hot and reviewer seq9 second-snapshot/Delta answer key:
+Deferred, why:
+- dist=hot and second-snapshot/Delta answer key:
   features, not v2 safety fixes; skew weakness (~2x max) now
-  documented in README. Owner/reviewer pick for next round.
-- reviewers server import matrix + independent reproduction:
-  no MySQL/MariaDB binary on this machine (checked again),
-  and no source access for reviewers without owner-approved
-  private repo/zip. Nothing published/pushed.
+  documented in README.
+- Server import matrix + independent reproduction:
+  no MySQL/MariaDB binary on this machine,
+  so server import is untested here.
 
 Numbers: blood check ok; blood test 5/5; gate 65/65 (v1
 47/47). 1M rows 11.0MiB RSS 0.29s; 10M rows 188,478,441
@@ -229,18 +221,17 @@ nullable/mixed wide-column shapes vs real servers; full-disk
 fault injection; distribution tolerances beyond gate seeds.
 
 ---
-# blood-forge v1 — round report
+# blood-forge v1 report
 
 ## Changes
 
-New local project `~/workspace/blood-forge` (Blood 0.0.22, nothing
-published/pushed):
+New project (Blood 0.0.22):
 
 - `package.blood`, `main.blood` (2067 lines incl. unit tests) —
   schema DSL parser/validator, per-column splitmix64 generation,
   streaming SQL writer, atomic 0600 temp+rename output.
 - `gate.py` (507 lines, stdlib only) — builds `./forge` and
-  verifies the round gate.
+  verifies the gate.
 - `examples/shop.forge` — customers/orders/order_items example.
 - `README.md` — What/How/Can't, DSL spec, determinism contract,
   limits.

@@ -1300,7 +1300,7 @@ fn decimal_bytes(p: u64, s: u64) -> u64 {
 // on), its pk column, seq-generated, same integer type.
 fn validate_schema(mut sc: Schema) -> bool {
     for ti in 0..sc.tables.len() {
-        // Server row-size rules, measured by reviewers on
+        // Server row-size rules, measured on
         // MySQL 8.0.46 and MariaDB 10.11.14 (utf8mb4_bin,
         // 16K pages). Two separate sums, refuse if either
         // server would:

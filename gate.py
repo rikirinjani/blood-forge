@@ -400,7 +400,7 @@ end
                 "  column id bigint pk\n" + "".join(
                     f"  column c{i} text pick=x\n"
                     for i in range(200)) + "end\n"),
-            # reviewers mixed row: 26 + 190*41 + 65*8 = 8336
+            # mixed row: 26 + 190*41 + 65*8 = 8336
             "190 text + 65 bigint mixed row": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -409,7 +409,7 @@ end
                 + "".join(
                     f"  column b{i} bigint range=0..9\n"
                     for i in range(65)) + "end\n"),
-            # Reviewer gate edge, over side: 26+190*41+39*8=8128
+            # Gate edge, over side: 26+190*41+39*8=8128
             "190 text + 39 bigint (inline sum 8128)": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -457,7 +457,7 @@ end
                 "  column c enum(" + ",".join(
                     f"{i:04d}" + "x" * 251
                     for i in range(1024)) + ")\nend\n"),
-            # reviewer seq1021.2: inline sum exactly 8126 fails both
+            # inline sum exactly 8126 fails both
             # servers; 26+190*41+62*5=8126 (decimal(10,0)=5)
             "190 text + 62 decimal(10,0) (inline sum 8126)": (
                 "database d\ntable t rows=1\n"
@@ -466,7 +466,7 @@ end
                     for i in range(190)) + "".join(
                     f"  column d{i} decimal(10,0) range=0..9\n"
                     for i in range(62)) + "end\n"),
-            # reviewer seq1021.1 table definition over 65245
+            # table definition over 65245
             "2 enum columns 1024 labels of 60 chars": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n" + "".join(
@@ -495,7 +495,7 @@ end
                 + "  column c enum(" + ",".join(
                     f"{j:04d}" + "x" * 56
                     for j in range(670)) + ")\nend\n"),
-            # reviewer seq1017 TEXT byte cap: raw pick cap is bytes
+            # TEXT byte cap: raw pick cap is bytes
             "text pick 16385 bytes": (
                 "database d\ntable t rows=1\n"
                 "  column id bigint pk\n"
@@ -759,7 +759,7 @@ end
                     "  column id bigint pk\n" + cols + "end\n")
 
         accept_cases = {
-            # Reviewer gate edge, under side: 26+190*41+38*8=8120
+            # Gate edge, under side: 26+190*41+38*8=8120
             "190 text + 38 bigint (inline sum 8120)": wide_schema(
                 "".join(f"  column t{i} text pick=x\n"
                         for i in range(190))
@@ -787,7 +787,7 @@ end
                     for i in range(1024)) + ")\n"),
             "enum label 255 characters": wide_schema(
                 "  column c enum(" + "x" * 255 + ",y)\n"),
-            # v4 edges (reviewer seq1021/reviewer seq1017)
+            # v4 edges
             "190 text + 61 decimal(10,0) (inline sum 8121)":
                 wide_schema(
                     "".join(f"  column t{i} text pick=x\n"
@@ -836,7 +836,7 @@ end
                   f"accept: {label}", r.stderr.strip())
         no_temps("v5 accept edges")
 
-        # reviewer seq1017: widest template the 16384-byte raw cap
+        # widest template the 16384-byte raw cap
         # allows (3276 x {row}); final row renders 6552 bytes,
         # far under the 65535 TEXT per-value limit. At the
         # 100M-row cap the same template renders 29484 bytes.
